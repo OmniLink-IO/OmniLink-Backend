@@ -11,9 +11,9 @@ build/
 *.so
 *.so.*
 *.out
-omnidrop_server
-omnidrop_client
-omnidrop_gateway
+omnilink_server
+omnilink_client
+omnilink_gateway
 
 # Runtime data & SQLite3 database
 data/*
@@ -23,55 +23,13 @@ data/*
 *.db-shm
 *.db-journal
 
-# Uploaded files & avatars
-storage/*
-!storage/.gitkeep
+# Local MinIO data
+minio_data/
 
 # Logs & debugging dumps
 *.log
-logs/
-core
-core.*
-vgcore.*
-
-# Editor & OS temporary files
-*.swp
-*.swo
-*~
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
-.env.local
-.env.*.local
-
-# Build artifacts & compiled binaries
-build/
-*.o
-*.d
-*.a
-*.so
-*.so.*
-*.out
-omnidrop_server
-omnidrop_client
-omnidrop_gateway
-
-# Runtime data & SQLite3 database
-data/*
-!data/.gitkeep
-*.db
-*.db-wal
-*.db-shm
-*.db-journal
-
-# Uploaded files & avatars
-storage/*
-!storage/.gitkeep
-
-# Logs & debugging dumps
-*.log
-logs/
+logs/*
+!logs/.gitkeep
 core
 core.*
 vgcore.*
