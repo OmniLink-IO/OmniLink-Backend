@@ -1,6 +1,6 @@
 CC      := gcc
 AR      := ar
-CFLAGS  := -Wall -Wextra -g -O2 -I. -Ilib -Iserver -Igateway
+CFLAGS  := -Wall -Wextra -g -O2 -I. -Ilib -Iserver -Iserver/handlers -Igateway
 PICFLAGS := -fPIC
 
 BUILD_DIR := build
@@ -36,7 +36,7 @@ ifeq ($(ENABLE_REDIS),1)
     SERVER_LIBS += -lhiredis
 endif
 
-.PHONY: all lib server client gateway clean
+.PHONY: all lib server client gateway test test-minio clean
 
 # 建置所有目標（需等 client 與 gateway 都有 main() 後再跑 make all）
 all: lib server client gateway
@@ -80,6 +80,56 @@ $(BUILD_DIR)/lib/%.o: lib/%.c
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+# 單元與整合測試（產物置於 build/tests/，不污染根目錄）
+TEST_DIR  := $(BUILD_DIR)/tests
+TEST_BINS := $(TEST_DIR)/test_db $(TEST_DIR)/test_auth $(TEST_DIR)/test_h_auth $(TEST_DIR)/test_net $(TEST_DIR)/test_minio
+
+$(TEST_DIR)/test_db: tests/test_db.c $(BUILD_DIR)/server/db.o
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $^ -lsqlite3
+
+$(TEST_DIR)/test_auth: tests/test_auth.c $(BUILD_DIR)/server/auth_crypto.o
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $^ -lcrypt
+
+$(TEST_DIR)/test_h_auth: tests/test_h_auth.c \
+	$(BUILD_DIR)/server/handlers/h_auth.o \
+	$(BUILD_DIR)/server/authz.o \
+	$(BUILD_DIR)/server/auth_crypto.o \
+	$(BUILD_DIR)/server/db.o
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $^ -lsqlite3 -lcrypt
+
+$(TEST_DIR)/test_net: tests/test_net.c \
+	$(BUILD_DIR)/server/worker.o \
+	$(BUILD_DIR)/server/handlers/h_auth.o \
+	$(BUILD_DIR)/server/authz.o \
+	$(BUILD_DIR)/server/auth_crypto.o \
+	$(BUILD_DIR)/server/db.o \
+	$(LIB_STATIC)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $^ -lsqlite3 -lcrypt
+
+$(TEST_DIR)/test_minio: tests/test_minio.c $(BUILD_DIR)/server/storage_minio.o
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $^ -lcurl
+
+test-minio: $(TEST_DIR)/test_minio
+	@$(TEST_DIR)/test_minio
+
+test: $(TEST_BINS)
+	@echo "=== [1/5] test_db ==="
+	@$(TEST_DIR)/test_db
+	@echo "=== [2/5] test_auth ==="
+	@$(TEST_DIR)/test_auth
+	@echo "=== [3/5] test_h_auth ==="
+	@$(TEST_DIR)/test_h_auth
+	@echo "=== [4/5] test_net ==="
+	@$(TEST_DIR)/test_net
+	@echo "=== [5/5] test_minio ==="
+	@$(TEST_DIR)/test_minio
+	@echo "=== All test suites passed ==="
 
 # 清除編譯產物
 clean:
