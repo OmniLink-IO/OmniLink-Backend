@@ -16,6 +16,7 @@
 #include <sqlite3.h>
 
 #define DB_DEFAULT_PATH        "data/omnilink.db"
+#define DB_DEFAULT_SCHEMA_PATH "sql/schema.sql"
 #define DB_BUSY_TIMEOUT_MS     5000
 
 #define DB_MEMBER_QUOTA_BYTES  INT64_C(5368709120)    /* 5 GB  */
