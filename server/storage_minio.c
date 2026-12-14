@@ -95,23 +95,24 @@ int minio_load_config_from_env(minio_config_t *cfg)
     const char *secret_key = getenv("MINIO_SECRET_KEY");
     const char *bucket = getenv("MINIO_BUCKET");
     const char *region = getenv("MINIO_REGION");
+    const char *timeout_str = getenv("MINIO_TIMEOUT_SEC");
 
-    snprintf(cfg->endpoint, sizeof(cfg->endpoint), "%s",
-             (endpoint && endpoint[0]) ? endpoint : "http://127.0.0.1:9000");
-    snprintf(cfg->bucket, sizeof(cfg->bucket), "%s",
-             (bucket && bucket[0]) ? bucket : "omnilink-files");
-    snprintf(cfg->region, sizeof(cfg->region), "%s",
-             (region && region[0]) ? region : "us-east-1");
-    cfg->timeout_sec = 30;
-
-    if (!access_key || !access_key[0] || !secret_key || !secret_key[0])
+    if (!endpoint || !endpoint[0] ||
+        !access_key || !access_key[0] ||
+        !secret_key || !secret_key[0] ||
+        !bucket || !bucket[0] ||
+        !region || !region[0])
     {
-        fprintf(stderr, "[MinIO] MINIO_ACCESS_KEY or MINIO_SECRET_KEY not set\n");
+        fprintf(stderr, "[MinIO] Missing required MINIO_* env vars in .env\n");
         return -2;
     }
 
+    snprintf(cfg->endpoint, sizeof(cfg->endpoint), "%s", endpoint);
     snprintf(cfg->access_key, sizeof(cfg->access_key), "%s", access_key);
     snprintf(cfg->secret_key, sizeof(cfg->secret_key), "%s", secret_key);
+    snprintf(cfg->bucket, sizeof(cfg->bucket), "%s", bucket);
+    snprintf(cfg->region, sizeof(cfg->region), "%s", region);
+    cfg->timeout_sec = (timeout_str && timeout_str[0]) ? strtol(timeout_str, NULL, 10) : 30;
     return 0;
 }
 

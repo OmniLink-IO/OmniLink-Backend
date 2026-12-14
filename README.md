@@ -5,7 +5,7 @@
 Install required build tools and C libraries (Ubuntu / WSL):
 
 ```bash
-sudo apt update && sudo apt install -y gcc make libsqlite3-dev libssl-dev libcurl4-openssl-dev
+sudo apt update && sudo apt install -y gcc make libsqlite3-dev libssl-dev libcurl4-openssl-dev libcrypt-dev
 ```
 
 ## Usage
