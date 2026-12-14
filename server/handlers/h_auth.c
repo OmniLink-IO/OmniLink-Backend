@@ -222,13 +222,14 @@ static int create_admin(sqlite3 *db)
     char hash[AUTH_HASH_SIZE];
 
     if (!password || !*password) {
-        fprintf(stderr, "[auth] %s 未設定，預設 admin 密碼為 \"admin\"\n",
-                AUTH_ADMIN_PASSWORD_ENV);
-        password = "admin";
+        fprintf(stderr, "[auth] 無法建立 admin：請於 .env 設定 %s（%d–%d bytes）\n",
+                AUTH_ADMIN_PASSWORD_ENV, AUTH_PASSWORD_MIN, AUTH_PASSWORD_MAX);
+        return -1;
     }
-    if (auth_hash_password(password, hash, sizeof(hash)) != 0) {
-        fprintf(stderr, "[auth] 無法建立 admin，請確認 %s 不超過 %d bytes\n",
-                AUTH_ADMIN_PASSWORD_ENV, AUTH_PASSWORD_MAX);
+    if (!auth_password_valid(password) ||
+        auth_hash_password(password, hash, sizeof(hash)) != 0) {
+        fprintf(stderr, "[auth] 無法建立 admin：%s 長度須為 %d–%d bytes\n",
+                AUTH_ADMIN_PASSWORD_ENV, AUTH_PASSWORD_MIN, AUTH_PASSWORD_MAX);
         return -1;
     }
     return db_seed_admin(db, hash) == DB_OK ? 0 : -1;

@@ -112,10 +112,16 @@ static void bootstrap_tests(void)
     memset(too_long, 'p', sizeof(too_long) - 1);
     too_long[sizeof(too_long) - 1] = '\0';
 
+    unsetenv(AUTH_ADMIN_PASSWORD_ENV);
+    CHECK(auth_bootstrap(path) != 0);       /* 空資料庫：未設定密碼要回報失敗 */
+    setenv(AUTH_ADMIN_PASSWORD_ENV, "short", 1);
+    CHECK(auth_bootstrap(path) != 0);       /* 空資料庫：密碼過短要回報失敗 */
     setenv(AUTH_ADMIN_PASSWORD_ENV, too_long, 1);
     CHECK(auth_bootstrap(path) != 0);       /* 空資料庫：密碼過長要回報失敗 */
     setenv(AUTH_ADMIN_PASSWORD_ENV, "test-admin-pass", 1);
     CHECK(auth_bootstrap(path) == 0);
+    unsetenv(AUTH_ADMIN_PASSWORD_ENV);
+    CHECK(auth_bootstrap(path) == 0);       /* 帳號已存在：不受影響 */
     setenv(AUTH_ADMIN_PASSWORD_ENV, too_long, 1);
     CHECK(auth_bootstrap(path) == 0);       /* 帳號已存在：不受影響 */
 
