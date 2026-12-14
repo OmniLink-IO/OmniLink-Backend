@@ -26,7 +26,7 @@ GATEWAY_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(GATEWAY_SRCS))
 
 # 連結函式庫
 BASE_LIBS   := -lpthread -lrt
-SERVER_LIBS := -lsqlite3 -lssl -lcrypto -lcurl $(BASE_LIBS)
+SERVER_LIBS := -lsqlite3 -lssl -lcrypto -lcurl -lcrypt $(BASE_LIBS)
 CLIENT_LIBS := -lssl -lcrypto $(BASE_LIBS)
 GATEWAY_LIBS := $(BASE_LIBS)
 
