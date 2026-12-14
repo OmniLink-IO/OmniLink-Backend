@@ -100,8 +100,13 @@ int proto_send(int fd, uint16_t opcode, uint16_t status, uint8_t flags,
 
     if (rc != PROTO_OK)
         return rc;
-    if (sock_write_n(fd, header, sizeof(header)) != 0 ||
-        (len > 0 && sock_write_n(fd, payload, len) != 0))
+    if (len == 0)
+        return sock_write_n(fd, header, sizeof(header)) == 0 ? PROTO_OK
+                                                             : PROTO_ERR_IO;
+    /* header 用 MSG_MORE 暫留，和 payload 一起送出。分兩次直接送會遇上
+     * Nagle + delayed ACK，帶 payload 的往返每次多等約 90 ms */
+    if (sock_write_more(fd, header, sizeof(header)) != 0 ||
+        sock_write_n(fd, payload, len) != 0)
         return PROTO_ERR_IO;
     return PROTO_OK;
 }

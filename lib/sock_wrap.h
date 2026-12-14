@@ -32,6 +32,9 @@ ssize_t sock_read_n(int fd, void *buf, size_t len);
 /* 寫完 len bytes。成功回 0，否則 -1（不會觸發 SIGPIPE） */
 int  sock_write_n(int fd, const void *buf, size_t len);
 
+/* 同 sock_write_n，但告知核心後面還有資料（MSG_MORE），和下一次寫入一起送出 */
+int  sock_write_more(int fd, const void *buf, size_t len);
+
 void sock_close(int fd);
 
 #endif /* OMNILINK_SOCK_WRAP_H */

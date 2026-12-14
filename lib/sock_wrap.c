@@ -118,12 +118,12 @@ ssize_t sock_read_n(int fd, void *buf, size_t len)
     return (ssize_t)done;
 }
 
-int sock_write_n(int fd, const void *buf, size_t len)
+static int write_all(int fd, const void *buf, size_t len, int flags)
 {
     const char *p = buf;
 
     while (len > 0) {
-        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+        ssize_t n = send(fd, p, len, flags | MSG_NOSIGNAL);
         if (n < 0 && errno == EINTR)
             continue;
         if (n <= 0)
@@ -132,6 +132,16 @@ int sock_write_n(int fd, const void *buf, size_t len)
         len -= (size_t)n;
     }
     return 0;
+}
+
+int sock_write_n(int fd, const void *buf, size_t len)
+{
+    return write_all(fd, buf, len, 0);
+}
+
+int sock_write_more(int fd, const void *buf, size_t len)
+{
+    return write_all(fd, buf, len, MSG_MORE);
 }
 
 void sock_close(int fd)
