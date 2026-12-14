@@ -13,21 +13,29 @@
 #include "sock_wrap.h"
 
 #define CATEGORY_COUNT  (OL_CAT_ADMIN + 1)
+#define CLOSE_HOOK_MAX  8
+#define DISCARD_CHUNK   (16 * 1024)
 
 /* 一條連線的接收狀態：先收滿 header，再收滿 payload */
 typedef struct {
     int         fd;
+    uint64_t    id;              /* 交給 handler 辨識連線，不重複使用 */
     char        ip[46];
     uint8_t     raw[OL_HEADER_SIZE];
     ol_header_t hdr;
-    uint8_t    *payload;
+    uint8_t    *payload;         /* 配置 cap + 1 bytes，多的 1 byte 放 '\0' */
+    size_t      cap;             /* payload 緩衝區可收的大小 */
     size_t      got;             /* 目前階段已收到的 bytes */
     int         in_payload;
+    int         discard;         /* 已拒絕，剩下的 payload 讀了就丟 */
     time_t      last_packet;     /* 上一個完整封包（或連線建立） */
     time_t      packet_start;    /* 目前封包第一個 byte，0 表示尚未開始 */
 } conn_t;
 
 static worker_handler_fn handlers[CATEGORY_COUNT];
+static worker_close_fn   close_hooks[CLOSE_HOOK_MAX];
+static int               close_hook_count;
+static uint64_t          last_conn_id;
 
 int worker_register(uint8_t category, worker_handler_fn fn)
 {
@@ -35,6 +43,14 @@ int worker_register(uint8_t category, worker_handler_fn fn)
         category == OL_CAT_AUTH)
         return -1;
     handlers[category] = fn;
+    return 0;
+}
+
+int worker_on_close(worker_close_fn fn)
+{
+    if (!fn || close_hook_count >= CLOSE_HOOK_MAX)
+        return -1;
+    close_hooks[close_hook_count++] = fn;
     return 0;
 }
 
@@ -46,12 +62,25 @@ static time_t now_sec(void)
     return ts.tv_sec;
 }
 
-static void conn_close(conn_t *c)
+/* payload 可能含密碼或 token，釋放前抹除 */
+static void free_payload(conn_t *c)
 {
     if (c->payload) {
-        explicit_bzero(c->payload, c->hdr.length);
+        explicit_bzero(c->payload, c->cap);
         free(c->payload);
+        c->payload = NULL;
     }
+    c->cap = 0;
+}
+
+static void conn_close(auth_env_t *env, conn_t *c)
+{
+    int i;
+
+    env->client_ip = c->ip;
+    for (i = 0; i < close_hook_count; i++)
+        close_hooks[i](env, c->id);
+    free_payload(c);
     sock_close(c->fd);
     memset(c, 0, sizeof(*c));
     c->fd = -1;
@@ -59,14 +88,10 @@ static void conn_close(conn_t *c)
 
 static void conn_reset_packet(conn_t *c)
 {
-    if (c->payload) {
-        /* payload 可能含密碼或 token */
-        explicit_bzero(c->payload, c->hdr.length);
-        free(c->payload);
-        c->payload = NULL;
-    }
+    free_payload(c);
     c->got = 0;
     c->in_payload = 0;
+    c->discard = 0;
     c->packet_start = 0;
 }
 
@@ -88,6 +113,7 @@ static int dispatch(auth_env_t *env, conn_t *c)
     int rc;
 
     env->client_ip = c->ip;
+    c->payload[h->length] = '\0';       /* handler 可把文字 body 當字串用 */
 
     if (proto_check_crc(c->raw, c->payload, h->length) != PROTO_OK) {
         db_audit_t entry = {
@@ -106,6 +132,7 @@ static int dispatch(auth_env_t *env, conn_t *c)
     status = authz_check(env, h->opcode, c->payload, h->length, &req);
     if (status != STATUS_OK)
         return reply_status(c, h->opcode, status) ? -1 : 0;
+    req.conn_id = c->id;
 
     category = (uint8_t)OL_OP_CATEGORY(h->opcode);
     if (h->opcode == OP_PING) {
@@ -134,34 +161,82 @@ static int dispatch(auth_env_t *env, conn_t *c)
 static int accept_header(conn_t *c)
 {
     int rc = proto_decode_header(c->raw, &c->hdr);
+    size_t cap;
 
     if (rc != PROTO_OK) {
         reply_status(c, c->hdr.opcode, STATUS_ERR_INVALID_PACKET);
         return -1;
     }
-    /* 未登入即可送的請求限制大小，避免被用來耗盡記憶體 */
-    if (!ol_opcode_requires_auth(c->hdr.opcode) &&
-        c->hdr.length > WORKER_ANON_MAX_PAYLOAD) {
-        reply_status(c, c->hdr.opcode, STATUS_ERR_INVALID_PACKET);
-        return -1;
-    }
-    if (c->hdr.length > 0) {
-        c->payload = malloc(c->hdr.length);
-        if (!c->payload)
+    cap = c->hdr.length;
+    if (cap > WORKER_ANON_MAX_PAYLOAD) {
+        if (!ol_opcode_requires_auth(c->hdr.opcode)) {
+            reply_status(c, c->hdr.opcode, STATUS_ERR_INVALID_PACKET);
             return -1;
+        }
+        cap = AUTHZ_TOKEN_LEN;      /* 先只收 token，驗證通過才收其餘部分 */
     }
+    c->payload = malloc(cap + 1);
+    if (!c->payload)
+        return -1;
+    c->cap = cap;
     c->in_payload = 1;
     c->got = 0;
+    return 0;
+}
+
+/*
+ * 超過 WORKER_ANON_MAX_PAYLOAD 的請求在收到 token 時呼叫：通過驗證才配置
+ * 完整緩衝區；否則立刻回覆，剩下的資料讀了就丟，連線仍可繼續使用。
+ */
+static int precheck(auth_env_t *env, conn_t *c)
+{
+    ol_status_t status = STATUS_ERR_INVALID_PACKET;     /* 尚未支援加密 */
+    request_ctx_t req;
+    uint8_t *full;
+
+    if (!(c->hdr.flags & OL_FLAG_ENCRYPTED)) {
+        env->client_ip = c->ip;
+        status = authz_check(env, c->hdr.opcode, c->payload, c->got, &req);
+        explicit_bzero(req.token, sizeof(req.token));
+    }
+    if (status != STATUS_OK) {
+        free_payload(c);
+        c->discard = 1;
+        return reply_status(c, c->hdr.opcode, status) == PROTO_OK ? 0 : -1;
+    }
+
+    full = malloc((size_t)c->hdr.length + 1);
+    if (!full)
+        return -1;
+    memcpy(full, c->payload, c->got);
+    free_payload(c);
+    c->payload = full;
+    c->cap = c->hdr.length;
     return 0;
 }
 
 /* socket 可讀時呼叫；只讀一次，避免單一連線霸佔 Worker。回 -1 表示關閉 */
 static int conn_read(auth_env_t *env, conn_t *c)
 {
-    uint8_t *dst = c->in_payload ? c->payload : c->raw;
-    size_t need = c->in_payload ? c->hdr.length : OL_HEADER_SIZE;
-    ssize_t n = recv(c->fd, dst + c->got, need - c->got, MSG_DONTWAIT);
+    static uint8_t scratch[DISCARD_CHUNK];
+    uint8_t *dst;
+    size_t want;
+    ssize_t n;
 
+    if (!c->in_payload) {
+        dst = c->raw + c->got;
+        want = OL_HEADER_SIZE - c->got;
+    } else if (!c->discard) {
+        dst = c->payload + c->got;
+        want = c->cap - c->got;
+    } else {
+        dst = scratch;
+        want = c->hdr.length - c->got;
+        if (want > sizeof(scratch))
+            want = sizeof(scratch);
+    }
+
+    n = recv(c->fd, dst, want, MSG_DONTWAIT);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
         return 0;
     if (n <= 0)
@@ -170,17 +245,21 @@ static int conn_read(auth_env_t *env, conn_t *c)
     if (!c->packet_start)
         c->packet_start = now_sec();
     c->got += (size_t)n;
-    if (c->got < need)
-        return 0;
 
     if (!c->in_payload) {
+        if (c->got < OL_HEADER_SIZE)
+            return 0;
         if (accept_header(c) != 0)
             return -1;
         if (c->hdr.length > 0)
             return 0;            /* payload 等下一次 poll */
+    } else if (!c->discard && c->got == c->cap && c->cap < c->hdr.length) {
+        return precheck(env, c);
     }
+    if (c->got < c->hdr.length)
+        return 0;
 
-    if (dispatch(env, c) != 0)
+    if (!c->discard && dispatch(env, c) != 0)
         return -1;
     conn_reset_packet(c);
     c->last_packet = now_sec();
@@ -200,6 +279,7 @@ static void accept_one(int listen_fd, conn_t *conns)
         if (conns[i].fd < 0) {
             sock_set_timeouts(fd, 0, WORKER_SEND_TIMEOUT_SEC);
             conns[i].fd = fd;
+            conns[i].id = ++last_conn_id;
             memcpy(conns[i].ip, ip, sizeof(ip));
             conns[i].last_packet = now_sec();
             return;
@@ -208,11 +288,12 @@ static void accept_one(int listen_fd, conn_t *conns)
     sock_close(fd);
 }
 
-static int expired(const conn_t *c, time_t now)
+static int expired(const conn_t *c, time_t now, int idle_timeout)
 {
-    if (c->packet_start && now - c->packet_start >= WORKER_PACKET_TIMEOUT_SEC)
-        return 1;
-    return now - c->last_packet >= WORKER_IDLE_TIMEOUT_SEC;
+    /* 收到一半的封包只看封包逾時；閒置逾時只計算兩個封包之間 */
+    if (c->packet_start)
+        return now - c->packet_start >= WORKER_PACKET_TIMEOUT_SEC;
+    return now - c->last_packet >= idle_timeout;
 }
 
 int worker_run(int listen_fd, const worker_config_t *cfg)
@@ -221,10 +302,12 @@ int worker_run(int listen_fd, const worker_config_t *cfg)
     static struct pollfd fds[WORKER_MAX_CONNS + 1];
     static int slot[WORKER_MAX_CONNS + 1];
     auth_env_t env = { 0 };
-    int i, result = 0;
+    int i, idle_timeout, result = 0;
 
     if (!cfg || !cfg->db_path || !cfg->sessions)
         return -1;
+    idle_timeout = cfg->idle_timeout_sec > 0 ? cfg->idle_timeout_sec
+                                             : WORKER_IDLE_TIMEOUT_SEC;
     env.sessions = cfg->sessions;
     if (db_open(cfg->db_path, &env.db) != DB_OK)     /* fork 之後才開 */
         return -1;
@@ -262,20 +345,20 @@ int worker_run(int listen_fd, const worker_config_t *cfg)
             conn_t *c = &conns[slot[i]];
 
             if (fds[i].revents && conn_read(&env, c) != 0)
-                conn_close(c);
+                conn_close(&env, c);
         }
         if (fds[0].revents & POLLIN)
             accept_one(listen_fd, conns);
 
         now = now_sec();
         for (i = 0; i < WORKER_MAX_CONNS; i++)
-            if (conns[i].fd >= 0 && expired(&conns[i], now))
-                conn_close(&conns[i]);
+            if (conns[i].fd >= 0 && expired(&conns[i], now, idle_timeout))
+                conn_close(&env, &conns[i]);
     }
 
     for (i = 0; i < WORKER_MAX_CONNS; i++)
         if (conns[i].fd >= 0)
-            conn_close(&conns[i]);
+            conn_close(&env, &conns[i]);
     db_close(env.db);
     return result;
 }
