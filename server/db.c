@@ -8,7 +8,8 @@
 static const char *SCHEMA_SQL =
     "CREATE TABLE IF NOT EXISTS users ("
     "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
-    "  username TEXT NOT NULL UNIQUE,"
+    /* NOCASE：Bob 與 bob 視為同一帳號（UNIQUE 與比對都套用） */
+    "  username TEXT NOT NULL UNIQUE COLLATE NOCASE,"
     "  password_hash TEXT NOT NULL,"
     "  role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),"
     "  quota_bytes INTEGER NOT NULL DEFAULT 5368709120,"
@@ -214,6 +215,24 @@ int db_seed_admin(sqlite3 *db, const char *password_hash)
 /* ------------------------------------------------------------------ */
 /* users                                                               */
 /* ------------------------------------------------------------------ */
+int db_has_users(sqlite3 *db, int *out_has_users)
+{
+    sqlite3_stmt *st;
+    int result = DB_OK;
+
+    if (!out_has_users)
+        return DB_ERR_INVALID;
+    if (prepare(db, "SELECT EXISTS (SELECT 1 FROM users);", &st) != DB_OK)
+        return DB_ERR_INTERNAL;
+
+    if (sqlite3_step(st) == SQLITE_ROW)
+        *out_has_users = sqlite3_column_int(st, 0);
+    else
+        result = fail(db, "has users");
+    sqlite3_finalize(st);
+    return result;
+}
+
 int db_user_create(sqlite3 *db, const char *username, const char *password_hash,
                    const char *role, int64_t *out_id)
 {
@@ -405,8 +424,9 @@ int db_file_can_read(sqlite3 *db, int64_t file_id, int64_t user_id, int *out_all
 
     if (prepare(db,
             "SELECT f.user_id = ?2 OR f.visibility = 'public_members' OR "
-            "EXISTS (SELECT 1 FROM file_permissions p "
-            "        WHERE p.file_id = f.id AND p.grantee_user_id = ?2) "
+            "(f.visibility = 'shared' AND EXISTS "
+            "  (SELECT 1 FROM file_permissions p "
+            "   WHERE p.file_id = f.id AND p.grantee_user_id = ?2)) "
             "FROM files f WHERE f.id = ?1;", &st) != DB_OK)
         return DB_ERR_INTERNAL;
 
@@ -497,7 +517,9 @@ int db_audit_count_failed_logins(sqlite3 *db, const char *username,
         return DB_ERR_INVALID;
     if (prepare(db,
             "SELECT COUNT(*) FROM audit_logs WHERE action = 'AUTH_LOGIN' "
-            "AND status = 'FAILURE' AND username = ?1 AND ip_addr = ?2 "
+            /* 不分大小寫計數，否則換大小寫就能繞過鎖定 */
+            "AND status = 'FAILURE' AND username = ?1 COLLATE NOCASE "
+            "AND ip_addr = ?2 "
             "AND created_at > datetime('now', '-' || ?3 || ' seconds');",
             &st) != DB_OK)
         return DB_ERR_INTERNAL;

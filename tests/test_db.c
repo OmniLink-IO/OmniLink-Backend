@@ -31,7 +31,9 @@ int main(void)
     CHECK(db_init_schema(db) == DB_OK);
     CHECK(db_init_schema(db) == DB_OK);                     /* 可重複執行 */
 
+    CHECK(db_has_users(db, &allowed) == DB_OK && !allowed);
     CHECK(db_seed_admin(db, "hash-a") == DB_OK);
+    CHECK(db_has_users(db, &allowed) == DB_OK && allowed);
     CHECK(db_seed_admin(db, "hash-b") == DB_OK);            /* 非空表不再寫入 */
     CHECK(db_user_get_by_name(db, "admin", &u) == DB_OK);
     CHECK(strcmp(u.password_hash, "hash-a") == 0);
@@ -41,6 +43,10 @@ int main(void)
     CHECK(db_user_create(db, "bob", "h", NULL, &bob) == DB_OK);
     CHECK(db_user_create(db, "amy", "h", NULL, &amy) == DB_OK);
     CHECK(db_user_create(db, "bob", "h", NULL, NULL) == DB_ERR_CONFLICT);
+    CHECK(db_user_create(db, "BOB", "h", NULL, NULL) == DB_ERR_CONFLICT);  /* 不分大小寫 */
+    CHECK(db_user_create(db, "Admin", "h", NULL, NULL) == DB_ERR_CONFLICT);
+    CHECK(db_user_get_by_name(db, "Bob", &u) == DB_OK && u.id == bob &&
+          strcmp(u.username, "bob") == 0);
     CHECK(db_user_create(db, "eve", "h", "root", NULL) == DB_ERR_INVALID);
     CHECK(db_user_get_by_name(db, "' OR 1=1 --", &u) == DB_ERR_NOT_FOUND);
 
@@ -60,6 +66,9 @@ int main(void)
     CHECK(sqlite3_exec(db,
         "INSERT INTO file_permissions (file_id, grantee_user_id, granted_by) "
         "VALUES (1, 3, 2);", NULL, NULL, NULL) == SQLITE_OK);
+    CHECK(db_file_can_read(db, 1, amy, &allowed) == DB_OK && !allowed);  /* private */
+    CHECK(sqlite3_exec(db, "UPDATE files SET visibility = 'shared';",
+                       NULL, NULL, NULL) == SQLITE_OK);
     CHECK(db_file_can_read(db, 1, amy, &allowed) == DB_OK && allowed);
     CHECK(db_file_can_read(db, 99, amy, &allowed) == DB_ERR_NOT_FOUND && !allowed);
 

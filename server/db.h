@@ -69,6 +69,11 @@ int  db_init_schema(sqlite3 *db);
 int  db_seed_admin(sqlite3 *db, const char *password_hash);
 
 /* ---- users ---- */
+/* username 不分大小寫：建立、查詢與登入失敗計數皆同 */
+
+/* users 表是否已有任何帳號 */
+int  db_has_users(sqlite3 *db, int *out_has_users);
+
 /* role 為 NULL 時視為 member；out_id 可為 NULL */
 int  db_user_create(sqlite3 *db, const char *username, const char *password_hash,
                     const char *role, int64_t *out_id);
@@ -100,7 +105,9 @@ int  db_user_each_object_key(sqlite3 *db, int64_t user_id,
 
 /* ---- 授權 ---- */
 /*
- * 一般使用者能否讀取檔案：擁有者、public_members、或列於 file_permissions。
+ * 一般使用者能否讀取檔案：擁有者、public_members，或 visibility 為 shared
+ * 且列於 file_permissions（private 時授權紀錄不生效，分享功能授權時
+ * 須一併把 visibility 設為 shared）。
  * admin 的放行由授權層判斷。檔案不存在回 DB_ERR_NOT_FOUND。
  */
 int  db_file_can_read(sqlite3 *db, int64_t file_id, int64_t user_id, int *out_allowed);
