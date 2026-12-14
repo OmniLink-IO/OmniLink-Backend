@@ -12,9 +12,9 @@ sudo apt update && sudo apt install -y gcc make libsqlite3-dev libssl-dev libcur
 
 ### 1. MinIO
 
-* Install MinIO with Docker container:
+* Install MinIO with Docker container (or connect to a remote MinIO server via VPN):
   * You can follow the MinIO official documentation to set up the environment: [MinIO Official Document](https://docs.min.io/aistor/installation/container/install/)
-  * If you need to change the default password, adjust the command with `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD`, for example:
+  * If you need to change the default password, adjust the command with `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` (at least 8 characters), for example:
 
     ```bash
     docker run -dt                                           \
@@ -33,10 +33,60 @@ sudo apt update && sudo apt install -y gcc make libsqlite3-dev libssl-dev libcur
     docker logs aistor-server
     ```
 
-### 2. Backend
+  * Ports:
+    * `:9000` — S3 API (used by `omnilink_server`)
+    * `:9001` — Web Console (for browser management & Access Keys)
 
-* Copy `.env.example` to `.env` (`cp .env.example .env`) and fill in your config values.
-* Execute steps:
-  1. `set -a && source .env && set +a`
-  2. `make server`
-  3. `./omnilink_server`
+### 2. Environment Variables (`.env`)
+
+Copy `.env.example` to `.env` and fill in your configuration:
+
+```bash
+cp .env.example .env
+```
+
+```env
+# Initial Admin Account (required when users table is empty; 8–72 bytes)
+# Wrap with single quotes if your password contains special characters like $, #, !
+OMNILINK_ADMIN_PASSWORD='your_admin_password'
+
+# SQLite3 Database (optional override)
+OMNILINK_DB_PATH=data/omnilink.db
+OMNILINK_SCHEMA_PATH=sql/schema.sql
+
+# MinIO S3 Object Storage (all required; use port 9000)
+MINIO_ENDPOINT=your_MinIO_endpoint
+MINIO_ACCESS_KEY=your_access_key
+MINIO_SECRET_KEY=your_secret_key
+MINIO_BUCKET=your_MinIO_bucket
+MINIO_REGION=your_MinIO_region
+MINIO_TIMEOUT_SEC=your_MinIO_timeout_sec
+```
+
+### 3. Build & Run
+
+```bash
+set -a && source .env && set +a
+make server
+./omnilink_server
+```
+
+## Testing
+
+Load `.env` first (required for `test_minio` to connect to MinIO), then run the test suites:
+
+```bash
+set -a && source .env && set +a
+
+# Run all 5 test suites (db, auth, h_auth, net, minio)
+make test
+
+# Run only the MinIO integration test
+make test-minio
+```
+
+Clean build & test artifacts:
+
+```bash
+make clean
+```
