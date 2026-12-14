@@ -29,7 +29,8 @@
 
 /*
  * Master 在 fork() 之前呼叫一次：建立 Schema，users 為空時建立 admin。
- * admin 密碼取自環境變數 OMNILINK_ADMIN_PASSWORD，未設定則為 "admin"。
+ * 只有在需要建立時才讀環境變數 OMNILINK_ADMIN_PASSWORD（未設定則為
+ * "admin"，超過 72 bytes 視為失敗）。帳號已存在時不受它影響。
  * 成功回 0。
  */
 int auth_bootstrap(const char *db_path);

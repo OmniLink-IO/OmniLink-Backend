@@ -36,6 +36,7 @@ typedef struct {
     char           token[AUTH_TOKEN_SIZE];
     const uint8_t *body;                         /* 指向 payload 內部 */
     size_t         body_len;
+    uint64_t       conn_id;                      /* Worker 填入的連線編號 */
 } request_ctx_t;
 
 /*
@@ -48,12 +49,16 @@ ol_status_t authz_check(const auth_env_t *env, uint16_t opcode,
 
 int authz_is_admin(const request_ctx_t *req);
 
-/* 下載／查看：admin、擁有者、public_members 或已被授權者 */
+/* 下載／查看：admin、擁有者、public_members，或 shared 且已被授權者 */
 ol_status_t authz_file_read(const auth_env_t *env, const request_ctx_t *req,
                             int64_t file_id);
 
-/* 重命名／移動／刪除／分享設定：僅擁有者或 admin */
-ol_status_t authz_file_manage(const auth_env_t *env, const request_ctx_t *req,
+/* 重命名／移動／刪除：僅擁有者（admin 不可改動他人的檔案） */
+ol_status_t authz_file_modify(const auth_env_t *env, const request_ctx_t *req,
                               int64_t file_id);
+
+/* 可見性與授權名單：擁有者或 admin */
+ol_status_t authz_file_share(const auth_env_t *env, const request_ctx_t *req,
+                             int64_t file_id);
 
 #endif /* OMNILINK_AUTHZ_H */

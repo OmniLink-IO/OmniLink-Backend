@@ -89,8 +89,9 @@ ol_status_t authz_file_read(const auth_env_t *env, const request_ctx_t *req,
     return (allowed || authz_is_admin(req)) ? STATUS_OK : STATUS_ERR_FORBIDDEN;
 }
 
-ol_status_t authz_file_manage(const auth_env_t *env, const request_ctx_t *req,
-                              int64_t file_id)
+/* 要求是檔案擁有者；admin_allowed 非 0 時 admin 也可以 */
+static ol_status_t require_owner(const auth_env_t *env, const request_ctx_t *req,
+                                 int64_t file_id, int admin_allowed)
 {
     int64_t owner = 0;
     int rc;
@@ -103,6 +104,18 @@ ol_status_t authz_file_manage(const auth_env_t *env, const request_ctx_t *req,
         return STATUS_ERR_NOT_FOUND;
     if (rc != DB_OK)
         return STATUS_ERR_INTERNAL;
-    return (owner == req->user_id || authz_is_admin(req))
+    return (owner == req->user_id || (admin_allowed && authz_is_admin(req)))
                ? STATUS_OK : STATUS_ERR_FORBIDDEN;
+}
+
+ol_status_t authz_file_modify(const auth_env_t *env, const request_ctx_t *req,
+                              int64_t file_id)
+{
+    return require_owner(env, req, file_id, 0);
+}
+
+ol_status_t authz_file_share(const auth_env_t *env, const request_ctx_t *req,
+                             int64_t file_id)
+{
+    return require_owner(env, req, file_id, 1);
 }

@@ -215,25 +215,35 @@ ol_status_t h_auth_handle(const auth_env_t *env, uint16_t opcode,
     }
 }
 
-int auth_bootstrap(const char *db_path)
+/* 建立預設管理員；只在 users 為空時呼叫 */
+static int create_admin(sqlite3 *db)
 {
     const char *password = getenv(AUTH_ADMIN_PASSWORD_ENV);
     char hash[AUTH_HASH_SIZE];
-    sqlite3 *db = NULL;
-    int result = -1;
 
     if (!password || !*password) {
         fprintf(stderr, "[auth] %s 未設定，預設 admin 密碼為 \"admin\"\n",
                 AUTH_ADMIN_PASSWORD_ENV);
         password = "admin";
     }
+    if (auth_hash_password(password, hash, sizeof(hash)) != 0) {
+        fprintf(stderr, "[auth] 無法建立 admin，請確認 %s 不超過 %d bytes\n",
+                AUTH_ADMIN_PASSWORD_ENV, AUTH_PASSWORD_MAX);
+        return -1;
+    }
+    return db_seed_admin(db, hash) == DB_OK ? 0 : -1;
+}
+
+int auth_bootstrap(const char *db_path)
+{
+    sqlite3 *db = NULL;
+    int has_users = 0;
+    int result = -1;
 
     if (db_open(db_path, &db) != DB_OK)
         return -1;
-    if (db_init_schema(db) == DB_OK &&
-        auth_hash_password(password, hash, sizeof(hash)) == 0 &&
-        db_seed_admin(db, hash) == DB_OK)
-        result = 0;
+    if (db_init_schema(db) == DB_OK && db_has_users(db, &has_users) == DB_OK)
+        result = has_users ? 0 : create_admin(db);
     db_close(db);
     return result;
 }

@@ -9,7 +9,9 @@
 #include "h_auth.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int failures = 0;
 
@@ -101,6 +103,29 @@ static void token_from_reply(char out[AUTH_TOKEN_SIZE])
 
 #define CRED(u, p) "{\"username\":\"" u "\",\"password\":\"" p "\"}"
 
+/* admin 密碼的環境變數只在需要建立帳號時才有影響 */
+static void bootstrap_tests(void)
+{
+    char path[64], extra[80], too_long[81];
+
+    snprintf(path, sizeof(path), "/tmp/ol_boot_%d.db", (int)getpid());
+    memset(too_long, 'p', sizeof(too_long) - 1);
+    too_long[sizeof(too_long) - 1] = '\0';
+
+    setenv(AUTH_ADMIN_PASSWORD_ENV, too_long, 1);
+    CHECK(auth_bootstrap(path) != 0);       /* 空資料庫：密碼過長要回報失敗 */
+    setenv(AUTH_ADMIN_PASSWORD_ENV, "test-admin-pass", 1);
+    CHECK(auth_bootstrap(path) == 0);
+    setenv(AUTH_ADMIN_PASSWORD_ENV, too_long, 1);
+    CHECK(auth_bootstrap(path) == 0);       /* 帳號已存在：不受影響 */
+
+    unlink(path);
+    snprintf(extra, sizeof(extra), "%s-wal", path);
+    unlink(extra);
+    snprintf(extra, sizeof(extra), "%s-shm", path);
+    unlink(extra);
+}
+
 int main(void)
 {
     char admin[AUTH_TOKEN_SIZE], bob[AUTH_TOKEN_SIZE], amy[AUTH_TOKEN_SIZE];
@@ -122,6 +147,7 @@ int main(void)
     CHECK(call(OP_AUTH_REGISTER, NULL, CRED("bob", "password1")) == STATUS_OK);
     CHECK(call(OP_AUTH_REGISTER, NULL, CRED("amy", "password2")) == STATUS_OK);
     CHECK(call(OP_AUTH_REGISTER, NULL, CRED("bob", "password1")) == STATUS_ERR_CONFLICT);
+    CHECK(call(OP_AUTH_REGISTER, NULL, CRED("Admin", "password1")) == STATUS_ERR_CONFLICT);
     CHECK(call(OP_AUTH_REGISTER, NULL, CRED("x y", "password1")) == STATUS_ERR_INVALID_PACKET);
     CHECK(call(OP_AUTH_REGISTER, NULL, CRED("carl", "short")) == STATUS_ERR_INVALID_PACKET);
     CHECK(call(OP_AUTH_REGISTER, NULL, "not json") == STATUS_ERR_INVALID_PACKET);
@@ -138,6 +164,8 @@ int main(void)
     CHECK(call(OP_AUTH_LOGIN, NULL, CRED("bob", "password1")) == STATUS_OK);
     token_from_reply(bob);
     CHECK(call(OP_AUTH_LOGIN, NULL, CRED("nobody", "password1")) == STATUS_ERR_UNAUTHORIZED);
+    CHECK(call(OP_AUTH_LOGIN, NULL, CRED("BOB", "password1")) == STATUS_OK);
+    CHECK(strstr(reply, "\"username\":\"bob\"") != NULL);   /* 回傳註冊時的寫法 */
 
     /* 授權 */
     CHECK(call(OP_PING, NULL, NULL) == STATUS_OK);
@@ -169,25 +197,39 @@ int main(void)
     CHECK(authz_check(&env, OP_FILE_DOWNLOAD, (const uint8_t *)amy,
                       AUTHZ_TOKEN_LEN, &req) == STATUS_OK);
     CHECK(authz_file_read(&env, &req, 1) == STATUS_ERR_FORBIDDEN);
-    CHECK(authz_file_manage(&env, &req, 1) == STATUS_ERR_FORBIDDEN);
+    CHECK(authz_file_modify(&env, &req, 1) == STATUS_ERR_FORBIDDEN);
+    CHECK(authz_file_share(&env, &req, 1) == STATUS_ERR_FORBIDDEN);
     CHECK(authz_file_read(&env, &req, 99) == STATUS_ERR_NOT_FOUND);
+    /* admin 可查看與管理分享，但不可改動他人的檔案 */
     CHECK(authz_check(&env, OP_FILE_DOWNLOAD, (const uint8_t *)admin,
                       AUTHZ_TOKEN_LEN, &req) == STATUS_OK);
     CHECK(authz_file_read(&env, &req, 1) == STATUS_OK);
-    CHECK(authz_file_manage(&env, &req, 1) == STATUS_OK);
+    CHECK(authz_file_share(&env, &req, 1) == STATUS_OK);
+    CHECK(authz_file_modify(&env, &req, 1) == STATUS_ERR_FORBIDDEN);
+    CHECK(authz_file_modify(&env, &req, 99) == STATUS_ERR_NOT_FOUND);
+    /* 擁有者兩者皆可 */
+    CHECK(call(OP_AUTH_LOGIN, NULL, CRED("bob", "password1")) == STATUS_OK);
+    token_from_reply(bob);
+    CHECK(authz_check(&env, OP_FILE_DELETE, (const uint8_t *)bob,
+                      AUTHZ_TOKEN_LEN, &req) == STATUS_OK);
+    CHECK(authz_file_modify(&env, &req, 1) == STATUS_OK);
+    CHECK(authz_file_share(&env, &req, 1) == STATUS_OK);
 
     /* 使用者被刪除後，舊 token 立即失效 */
     CHECK(db_user_delete(env.db, 3, 1) == DB_OK);
     CHECK(call(OP_AUTH_ME, amy, NULL) == STATUS_ERR_UNAUTHORIZED);
 
-    /* 連續失敗鎖定：同帳號 + 同 IP */
+    /* 連續失敗鎖定：同帳號 + 同 IP，換大小寫不能繞過 */
     for (i = 0; i < AUTH_LOGIN_MAX_FAILURES; i++)
-        CHECK(call(OP_AUTH_LOGIN, NULL, CRED("bob", "wrongpass")) == STATUS_ERR_UNAUTHORIZED);
-    CHECK(call(OP_AUTH_LOGIN, NULL, CRED("bob", "password1")) == STATUS_ERR_FORBIDDEN);
+        CHECK(call(OP_AUTH_LOGIN, NULL,
+                   i % 2 ? CRED("BOB", "wrongpass") : CRED("bob", "wrongpass"))
+              == STATUS_ERR_UNAUTHORIZED);
+    CHECK(call(OP_AUTH_LOGIN, NULL, CRED("Bob", "password1")) == STATUS_ERR_FORBIDDEN);
     env.client_ip = "10.0.0.2";
     CHECK(call(OP_AUTH_LOGIN, NULL, CRED("bob", "password1")) == STATUS_OK);
 
     db_close(env.db);
+    bootstrap_tests();
     printf(failures ? "%d check(s) failed\n" : "all h_auth tests passed\n", failures);
     return failures != 0;
 }
