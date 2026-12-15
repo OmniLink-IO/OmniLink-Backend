@@ -118,6 +118,65 @@ $(TEST_DIR)/test_minio: tests/test_minio.c $(BUILD_DIR)/server/storage_minio.o
 test-minio: $(TEST_DIR)/test_minio
 	@$(TEST_DIR)/test_minio
 
+FOLDER_SRCS := server/handlers/h_folders.c server/db.c server/ipc.c
+FOLDER_LIBS := server/storage_minio.c -lcurl -lsqlite3 -pthread
+
+FILE_TEST_SRCS := server/handlers/h_files.c server/authz.c server/db.c server/ipc.c lib/protocol.c lib/crc32.c lib/sock_wrap.c
+
+.PHONY: test-file-delete
+test-file-delete:
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_file_delete.c $(FILE_TEST_SRCS) -lsqlite3 -pthread -o $(TEST_DIR)/test_file_delete
+	@$(TEST_DIR)/test_file_delete
+
+.PHONY: test-file-update
+test-file-update:
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_file_update.c $(FILE_TEST_SRCS) server/storage_minio.c -lsqlite3 -lcurl -pthread -o $(TEST_DIR)/test_file_update
+	@$(TEST_DIR)/test_file_update
+
+.PHONY: test-file-download
+test-file-download:
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_file_download.c $(FILE_TEST_SRCS) -lsqlite3 -pthread -o $(TEST_DIR)/test_file_download
+	@$(TEST_DIR)/test_file_download
+
+.PHONY: test-folder-delete
+test-folder-delete:
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_folder_delete.c $(FOLDER_SRCS) -lsqlite3 -pthread -o $(TEST_DIR)/test_folder_delete
+	@$(TEST_DIR)/test_folder_delete
+
+.PHONY: test-tree
+test-tree:
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_tree.c $(FOLDER_SRCS) $(FOLDER_LIBS) -o $(TEST_DIR)/test_tree
+	@$(TEST_DIR)/test_tree
+
+.PHONY: test-folder-update
+test-folder-update:
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_folder_update.c $(FOLDER_SRCS) $(FOLDER_LIBS) -o $(TEST_DIR)/test_folder_update
+	@$(TEST_DIR)/test_folder_update
+
+.PHONY: test-folder-list
+test-folder-list:
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_folder_list.c $(FOLDER_SRCS) $(FOLDER_LIBS) -o $(TEST_DIR)/test_folder_list
+	@$(TEST_DIR)/test_folder_list
+
+.PHONY: test-folder
+test-folder:
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_h_folders.c $(FOLDER_SRCS) $(FOLDER_LIBS) -o $(TEST_DIR)/test_h_folders
+	@$(TEST_DIR)/test_h_folders
+
+.PHONY: test-quota
+test-quota:
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_quota.c server/quota.c server/ipc.c server/db.c -pthread -lsqlite3 -o $(TEST_DIR)/test_quota
+	@$(TEST_DIR)/test_quota
+
 test: $(TEST_BINS)
 	@echo "=== [1/5] test_db ==="
 	@$(TEST_DIR)/test_db
