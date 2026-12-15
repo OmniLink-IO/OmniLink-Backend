@@ -1,4 +1,5 @@
 #include "worker.h"
+#include "ipc.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -82,6 +83,7 @@ static void conn_close(auth_env_t *env, conn_t *c)
         close_hooks[i](env, c->id);
     free_payload(c);
     sock_close(c->fd);
+    ipc_stats_add(env->sessions, -1, 0, 0);  // 斷線、逾時和正常停機都從這裡扣一次。
     memset(c, 0, sizeof(*c));
     c->fd = -1;
 }
@@ -242,6 +244,7 @@ static int conn_read(auth_env_t *env, conn_t *c)
     if (n <= 0)
         return -1;
 
+    ipc_stats_add(env->sessions, 0, 0, (uint64_t)n);  // 即使中途斷線，已收到的資料仍算流量。
     if (!c->packet_start)
         c->packet_start = now_sec();
     c->got += (size_t)n;
@@ -259,6 +262,8 @@ static int conn_read(auth_env_t *env, conn_t *c)
     if (c->got < c->hdr.length)
         return 0;
 
+    // 標頭和內容都收齊才算一次請求，分段接收或回覆不重複計數。
+    ipc_stats_add(env->sessions, 0, 1, 0);
     if (!c->discard && dispatch(env, c) != 0)
         return -1;
     conn_reset_packet(c);
@@ -266,8 +271,11 @@ static int conn_read(auth_env_t *env, conn_t *c)
     return 0;
 }
 
-static void accept_one(int listen_fd, conn_t *conns)
+static void accept_one(int listen_fd, conn_t *conns, const session_store_t *sessions)
 {
+    // listen_fd（int）父行程建立的監聽 Socket。
+    // conns（conn_t *）目前 Worker 用來保存每條連線狀態的陣列。
+    // sessions（const session_store_t *）Worker 設定中用來更新統計的共享介面。
     char ip[46] = "";
     int fd = sock_accept(listen_fd, ip, sizeof(ip));
     int i;
@@ -279,6 +287,7 @@ static void accept_one(int listen_fd, conn_t *conns)
         if (conns[i].fd < 0) {
             sock_set_timeouts(fd, 0, WORKER_SEND_TIMEOUT_SEC);
             conns[i].fd = fd;
+            ipc_stats_add(sessions, 1, 0, 0);  // 有空位並接管連線後才增加計數。
             conns[i].id = ++last_conn_id;
             memcpy(conns[i].ip, ip, sizeof(ip));
             conns[i].last_packet = now_sec();
@@ -344,11 +353,21 @@ int worker_run(int listen_fd, const worker_config_t *cfg)
         for (i = 1; i < count; i++) {
             conn_t *c = &conns[slot[i]];
 
-            if (fds[i].revents && conn_read(&env, c) != 0)
+            // 沒有讀取事件或斷線通知時，跳過這條連線。
+            if (!fds[i].revents)
+                continue;
+            uint64_t before = sock_bytes_written();  // 開始處理前的累計送出量。
+            int rc = conn_read(&env, c);  // 收包並處理請求，下載時可能連續回傳多包。
+            uint64_t sent = sock_bytes_written() - before;  // 包含 Handler 和 Worker 寫出的資料。
+            // 即使中途出錯，仍須記錄已成功送出的部分。
+            if (sent)
+                ipc_stats_add(env.sessions, 0, 0, sent);
+            // 讀取或回覆失敗時，統一關閉連線並扣除計數。
+            if (rc != 0)
                 conn_close(&env, c);
         }
         if (fds[0].revents & POLLIN)
-            accept_one(listen_fd, conns);
+            accept_one(listen_fd, conns, env.sessions);
 
         now = now_sec();
         for (i = 0; i < WORKER_MAX_CONNS; i++)
