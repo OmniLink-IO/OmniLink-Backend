@@ -10,6 +10,8 @@
 // 鎖和資料放在同一塊共享記憶體，所有 Worker 共用。
 typedef struct
 {
+    ipc_stats_t stats;           // 匿名共享記憶體的初始值全為 0。
+    pthread_mutex_t stats_lock;  // 更新統計時不必鎖住 Session 表。
     pthread_mutex_t lock;  // 保護整張 Session 表的讀寫。
     pthread_mutex_t quota_locks[MAX_LOCK_SLOTS];  // 依使用者 ID 分配的配額鎖。
     session_entry_t entries[MAX_SESSIONS];  // 每一格保存一筆登入紀錄。
@@ -174,6 +176,7 @@ int ipc_init(session_store_t *store)
     pthread_mutexattr_t attr;  // 建立互斥鎖時使用的跨行程設定。
     pthread_mutexattr_init(&attr);                               // 初始化互斥鎖的屬性設定。
     pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED); // 允許不同行程共用這把鎖。
+    pthread_mutex_init(&table->stats_lock, &attr); // 讓各行程輪流更新統計。
     pthread_mutex_init(&table->lock, &attr);                     // 依照上述設定，在共享表內建立互斥鎖。
     // 逐一初始化所有配額鎖，讓每個槽位都能跨行程使用。
     for (int i = 0; i < MAX_LOCK_SLOTS; i++)
@@ -186,12 +189,41 @@ int ipc_init(session_store_t *store)
     return 0;
 }
 
+void ipc_stats_add(const session_store_t *store, int delta, uint64_t requests, uint64_t bytes)
+{
+    // store（const session_store_t *）Worker 從啟動設定取得的共享介面。
+    // delta（int）接入連線傳 1，關閉傳 -1，單純收送資料傳 0。
+    // requests（uint64_t）收齊一個請求傳 1，其他情況傳 0。
+    // bytes（uint64_t）本次 recv 或 send 實際成功傳輸的位元組數。
+    // 獨立網路測試可自行提供 Session 介面，其 ctx 沒有 IPC 統計欄位。
+    if (store->add != add)
+        return;
+
+    shared_table_t *table = store->ctx;  // 父行程建立的共享表。
+    pthread_mutex_lock(&table->stats_lock);  // 避免兩個 Worker 同時改寫同一數值。
+    table->stats.active_connections += delta;
+    table->stats.total_requests += requests;
+    table->stats.total_bytes_transferred += bytes;
+    pthread_mutex_unlock(&table->stats_lock);  // 更新完成，讓其他行程讀寫。
+}
+
+ipc_stats_t ipc_stats_get(const session_store_t *store)
+{
+    // store（const session_store_t *）由 ipc_init 建立的共享介面。
+    shared_table_t *table = store->ctx;  // 所有 Worker 累計數值的位置。
+    pthread_mutex_lock(&table->stats_lock);  // 讀取期間暫停更新，取得同一時刻的三個數值。
+    ipc_stats_t stats = table->stats;  // 複製一份，解鎖後仍能安全讀取。
+    pthread_mutex_unlock(&table->stats_lock);  // 讀完立即解鎖。
+    return stats;
+}
+
 // 釋放共享記憶體
 void ipc_destroy(session_store_t *store)
 {
     // store（session_store_t *）父行程傳入先前初始化的介面，用來找到要釋放的共享表。
 
     shared_table_t *table = store->ctx;  // 指向所有 Worker 共用的 Session 表和配額鎖。
+    pthread_mutex_destroy(&table->stats_lock); // 所有 Worker 已停止，釋放統計鎖。
     pthread_mutex_destroy(&table->lock); // 所有 Worker 結束後，銷毀互斥鎖。
     // 逐一銷毀配額鎖，完成後才能解除記憶體映射。
     for (int i = 0; i < MAX_LOCK_SLOTS; i++)

@@ -8,6 +8,9 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+// 目前執行緒經由 sock_write_n 和 sock_write_more 成功送出的累計位元組數。
+uint64_t sock_bytes_written(void);
+
 /* 建立監聽 socket（IPv4，non-blocking）。host 為 NULL 表示所有介面。失敗回 -1 */
 int  sock_listen(const char *host, uint16_t port, int backlog);
 

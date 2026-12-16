@@ -14,6 +14,7 @@
 #include "logger.h"
 #include "protocol.h"
 #include "sock_wrap.h"
+#include "storage_minio.h"
 #include "worker.h"
 
 #include <assert.h>
@@ -24,6 +25,19 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+int minio_load_config_from_env(minio_config_t *cfg)
+{
+    (void)cfg;
+    return -1;
+}
+
+int minio_delete_object(const minio_config_t *cfg, const char *key)
+{
+    (void)cfg;
+    (void)key;
+    return -1;
+}
 
 static ol_status_t call_admin(const auth_env_t *env, int64_t user_id,
                               const char *role, uint16_t opcode,

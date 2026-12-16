@@ -10,7 +10,7 @@
 
 #include "worker.h"
 
-/* Worker 驗證登入與 admin 角色後，透過此入口分派管理請求 */
+// 管理員功能的共同入口，參數格式與 worker_handler_fn 相同。
 ol_status_t h_admin_handle(const auth_env_t *env, int fd, const ol_header_t *hdr,
                            const request_ctx_t *req, worker_reply_t *reply);
 
