@@ -118,6 +118,14 @@ ssize_t sock_read_n(int fd, void *buf, size_t len)
     return (ssize_t)done;
 }
 
+static _Thread_local uint64_t written;  // 每個執行緒各自累計，避免混入其他執行緒的流量。
+
+uint64_t sock_bytes_written(void)
+{
+    // 無參數。呼叫端用前後兩次讀值的差，算出這次回覆送出的資料量。
+    return written;
+}
+
 static int write_all(int fd, const void *buf, size_t len, int flags)
 {
     const char *p = buf;
@@ -128,6 +136,7 @@ static int write_all(int fd, const void *buf, size_t len, int flags)
             continue;
         if (n <= 0)
             return -1;
+        written += (uint64_t)n;  // send 可能只送出一部分，只計入成功的長度。
         p += n;
         len -= (size_t)n;
     }

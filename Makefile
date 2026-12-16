@@ -102,6 +102,7 @@ $(TEST_DIR)/test_h_auth: tests/test_h_auth.c \
 	$(CC) $(CFLAGS) -o $@ $^ -lsqlite3 -lcrypt
 
 $(TEST_DIR)/test_net: tests/test_net.c \
+	$(BUILD_DIR)/server/ipc.o \
 	$(BUILD_DIR)/server/worker.o \
 	$(BUILD_DIR)/server/handlers/h_auth.o \
 	$(BUILD_DIR)/server/authz.o \
@@ -123,6 +124,32 @@ FOLDER_LIBS := server/storage_minio.c -lcurl -lsqlite3 -pthread
 
 FILE_TEST_SRCS := server/handlers/h_files.c server/authz.c server/db.c server/ipc.c lib/protocol.c lib/crc32.c lib/sock_wrap.c
 
+ADMIN_WORKER_SRCS := server/handlers/h_admin.c server/worker.c server/handlers/h_auth.c server/authz.c server/auth_crypto.c server/db.c server/ipc.c
+
+.PHONY: test-admin-stats
+test-admin-stats: $(LIB_STATIC)
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_admin_stats.c $(ADMIN_WORKER_SRCS) server/storage_minio.c $(LIB_STATIC) -lsqlite3 -lcrypt -lcurl -pthread -o $(TEST_DIR)/test_admin_stats
+	@$(TEST_DIR)/test_admin_stats
+
+.PHONY: test-admin-delete
+test-admin-delete: $(LIB_STATIC)
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_admin_delete.c $(ADMIN_WORKER_SRCS) $(LIB_STATIC) -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_admin_delete
+	@$(TEST_DIR)/test_admin_delete
+
+.PHONY: test-admin-quota
+test-admin-quota: $(LIB_STATIC)
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_admin_quota.c $(ADMIN_WORKER_SRCS) server/quota.c server/storage_minio.c $(LIB_STATIC) -lsqlite3 -lcrypt -lcurl -pthread -o $(TEST_DIR)/test_admin_quota
+	@$(TEST_DIR)/test_admin_quota
+
+.PHONY: test-admin-users
+test-admin-users:
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_admin_users.c server/handlers/h_admin.c server/authz.c server/db.c server/ipc.c server/storage_minio.c -lsqlite3 -lcurl -pthread -o $(TEST_DIR)/test_admin_users
+	@$(TEST_DIR)/test_admin_users
+
 .PHONY: test-file-delete
 test-file-delete:
 	@mkdir -p $(TEST_DIR)
@@ -134,6 +161,12 @@ test-file-update:
 	@mkdir -p $(TEST_DIR)
 	$(CC) $(CFLAGS) -UNDEBUG tests/test_file_update.c $(FILE_TEST_SRCS) server/storage_minio.c -lsqlite3 -lcurl -pthread -o $(TEST_DIR)/test_file_update
 	@$(TEST_DIR)/test_file_update
+
+.PHONY: test-ipc-stats
+test-ipc-stats:
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_ipc_stats.c $(FILE_TEST_SRCS) server/worker.c server/handlers/h_auth.c server/auth_crypto.c -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_ipc_stats
+	@$(TEST_DIR)/test_ipc_stats
 
 .PHONY: test-file-download
 test-file-download:
