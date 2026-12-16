@@ -211,6 +211,12 @@ test-file-upload:
 	$(CC) $(CFLAGS) -UNDEBUG tests/test_file_upload.c $(FILE_TEST_SRCS) -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_file_upload
 	@$(TEST_DIR)/test_file_upload
 
+.PHONY: test-gateway-upload
+test-gateway-upload: $(LIB_STATIC)
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_gateway_upload.c gateway/gw_http.c gateway/gw_routes.c server/worker.c server/handlers/h_auth.c server/handlers/h_folders.c server/handlers/h_files.c server/authz.c server/auth_crypto.c server/quota.c server/db.c server/ipc.c $(LIB_STATIC) -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_gateway_upload
+	@$(TEST_DIR)/test_gateway_upload
+
 .PHONY: test-folder-delete
 test-folder-delete:
 	@mkdir -p $(TEST_DIR)

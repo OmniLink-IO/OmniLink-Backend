@@ -405,12 +405,21 @@ static ol_status_t upload_chunk(const auth_env_t *env, const ol_header_t *hdr,
                      status == STATUS_OK ? "SUCCESS" : "FAILURE");
 
     if (status == STATUS_OK) {
-        char *out = malloc(512);
+        char esc_name[520];
+        size_t j = 0;
+        for (size_t i = 0; saved_name[i] && j + 2 < sizeof(esc_name); i++) {
+            if (saved_name[i] == '"' || saved_name[i] == '\\')
+                esc_name[j++] = '\\';
+            esc_name[j++] = saved_name[i];
+        }
+        esc_name[j] = '\0';
+
+        char *out = malloc(768);
         if (!out)
             return STATUS_ERR_INTERNAL;
-        int len = snprintf(out, 512,
+        int len = snprintf(out, 768,
                            "{\"id\":%lld,\"filename\":\"%s\",\"size\":%lld,\"mime_type\":\"%s\"}",
-                           (long long)file_id, saved_name, (long long)saved_size, saved_mime);
+                           (long long)file_id, esc_name, (long long)saved_size, saved_mime);
         reply->data = (uint8_t *)out;
         reply->len = (size_t)len;
     }
