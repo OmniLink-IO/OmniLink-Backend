@@ -36,7 +36,7 @@ ifeq ($(ENABLE_REDIS),1)
     SERVER_LIBS += -lhiredis
 endif
 
-.PHONY: all lib server client gateway test test-minio clean
+.PHONY: all lib server client gateway test test-minio test-logger test-shares test-admin clean
 
 # 建置所有目標（需等 client 與 gateway 都有 main() 後再跑 make all）
 all: lib server client gateway
@@ -104,6 +104,7 @@ $(TEST_DIR)/test_h_auth: tests/test_h_auth.c \
 $(TEST_DIR)/test_net: tests/test_net.c \
 	$(BUILD_DIR)/server/ipc.o \
 	$(BUILD_DIR)/server/worker.o \
+	$(BUILD_DIR)/server/audit.o \
 	$(BUILD_DIR)/server/handlers/h_auth.o \
 	$(BUILD_DIR)/server/authz.o \
 	$(BUILD_DIR)/server/auth_crypto.o \
@@ -111,6 +112,32 @@ $(TEST_DIR)/test_net: tests/test_net.c \
 	$(LIB_STATIC)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -o $@ $^ -lsqlite3 -lcrypt
+
+$(TEST_DIR)/test_logger: tests/test_logger.c \
+	$(BUILD_DIR)/server/audit.o \
+	$(BUILD_DIR)/server/db.o \
+	$(LIB_STATIC)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -UNDEBUG -o $@ $^ -lsqlite3 -lpthread
+
+test-logger: $(TEST_DIR)/test_logger
+	@$(TEST_DIR)/test_logger
+
+SHARE_TEST_SRCS := server/handlers/h_shares.c server/handlers/h_auth.c server/authz.c server/auth_crypto.c server/audit.c server/db.c server/ipc.c server/worker.c
+
+.PHONY: test-shares
+test-shares: $(LIB_STATIC)
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_h_shares.c $(SHARE_TEST_SRCS) $(LIB_STATIC) -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_h_shares
+	@$(TEST_DIR)/test_h_shares
+
+ADMIN_TEST_SRCS := server/handlers/h_admin.c server/handlers/h_auth.c server/authz.c server/auth_crypto.c server/audit.c server/db.c server/ipc.c server/worker.c
+
+.PHONY: test-admin
+test-admin: $(LIB_STATIC)
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_h_admin.c $(ADMIN_TEST_SRCS) $(LIB_STATIC) -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_h_admin
+	@$(TEST_DIR)/test_h_admin
 
 $(TEST_DIR)/test_minio: tests/test_minio.c $(BUILD_DIR)/server/storage_minio.o
 	@mkdir -p $(dir $@)
@@ -124,7 +151,7 @@ FOLDER_LIBS := server/storage_minio.c -lcurl -lsqlite3 -pthread
 
 FILE_TEST_SRCS := server/handlers/h_files.c server/authz.c server/db.c server/ipc.c lib/protocol.c lib/crc32.c lib/sock_wrap.c
 
-ADMIN_WORKER_SRCS := server/handlers/h_admin.c server/worker.c server/handlers/h_auth.c server/authz.c server/auth_crypto.c server/db.c server/ipc.c
+ADMIN_WORKER_SRCS := server/handlers/h_admin.c server/worker.c server/handlers/h_auth.c server/authz.c server/auth_crypto.c server/audit.c server/db.c server/ipc.c
 
 .PHONY: test-admin-stats
 test-admin-stats: $(LIB_STATIC)
@@ -145,9 +172,9 @@ test-admin-quota: $(LIB_STATIC)
 	@$(TEST_DIR)/test_admin_quota
 
 .PHONY: test-admin-users
-test-admin-users:
+test-admin-users: $(LIB_STATIC)
 	@mkdir -p $(TEST_DIR)
-	$(CC) $(CFLAGS) -UNDEBUG tests/test_admin_users.c server/handlers/h_admin.c server/authz.c server/db.c server/ipc.c server/storage_minio.c -lsqlite3 -lcurl -pthread -o $(TEST_DIR)/test_admin_users
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_admin_users.c server/handlers/h_admin.c server/authz.c server/db.c server/ipc.c server/audit.c server/storage_minio.c $(LIB_STATIC) -lsqlite3 -lcurl -pthread -o $(TEST_DIR)/test_admin_users
 	@$(TEST_DIR)/test_admin_users
 
 .PHONY: test-file-delete
@@ -165,7 +192,7 @@ test-file-update:
 .PHONY: test-ipc-stats
 test-ipc-stats:
 	@mkdir -p $(TEST_DIR)
-	$(CC) $(CFLAGS) -UNDEBUG tests/test_ipc_stats.c $(FILE_TEST_SRCS) server/worker.c server/handlers/h_auth.c server/auth_crypto.c -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_ipc_stats
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_ipc_stats.c $(FILE_TEST_SRCS) server/worker.c server/handlers/h_auth.c server/auth_crypto.c server/audit.c lib/logger.c -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_ipc_stats
 	@$(TEST_DIR)/test_ipc_stats
 
 .PHONY: test-file-download

@@ -1,46 +1,238 @@
-// 後端各項功能的實際處理邏輯，此 .c 檔負責人員管理、系統統計、日誌查詢
+#define _POSIX_C_SOURCE 200809L
+
 #include "h_admin.h"
-#include "ipc.h"
-#include "storage_minio.h"
+
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-// 0x0501 查詢全站檔案用量、上線人數與 Worker 統計。
-static ol_status_t storage_stats(const auth_env_t *env, worker_reply_t *reply)
+#include "audit.h"
+#include "authz.h"
+#include "db.h"
+#include "ipc.h"
+#include "logger.h"
+#include "storage_minio.h"
+
+#define ADMIN_BODY_MAX 4096
+
+static int check_json_object(sqlite3 *db, const char *json, int len)
 {
-    // env（const auth_env_t *）Worker 提供的 SQLite 連線和跨行程共享表。
-    // reply（worker_reply_t *，輸出）Worker 建立的回覆，負責送出及釋放 JSON。
-    const char *sql = "SELECT COALESCE(SUM(size), 0), COUNT(*) FROM files";  // 空站的總用量為 0。
-    sqlite3_stmt *stmt;  // 編譯後的統計查詢。
-    // 編譯失敗就停止，避免把資料庫錯誤當作零用量。
-    if (sqlite3_prepare_v2(env->db, sql, -1, &stmt, NULL) != SQLITE_OK)
+    sqlite3_stmt *st = NULL;
+    int ok = 0;
+
+    if (!json || len <= 0 || len > ADMIN_BODY_MAX)
+        return 0;
+
+    if (sqlite3_prepare_v2(db,
+            "SELECT json_valid(?1) AND json_type(?1) = 'object';",
+            -1, &st, NULL) != SQLITE_OK)
+        return 0;
+
+    sqlite3_bind_text(st, 1, json, len, SQLITE_STATIC);
+    if (sqlite3_step(st) == SQLITE_ROW)
+        ok = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    return ok;
+}
+
+/* 讀取可選的正整數欄位；缺漏或 null 時 *out_val = 0 並回 0，型別或值不合法回 -1 */
+static int read_opt_pos_int64(sqlite3 *db, const char *json, int len,
+                              const char *path, int64_t *out_val)
+{
+    sqlite3_stmt *st = NULL;
+    int rc, present, is_int;
+    int64_t val;
+
+    *out_val = 0;
+    if (sqlite3_prepare_v2(db,
+            "SELECT json_type(?1, ?2) IS NOT NULL AND json_type(?1, ?2) <> 'null',"
+            " json_type(?1, ?2) = 'integer',"
+            " json_extract(?1, ?2);",
+            -1, &st, NULL) != SQLITE_OK)
+        return -1;
+
+    sqlite3_bind_text(st, 1, json, len, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, path, -1, SQLITE_STATIC);
+    rc = sqlite3_step(st);
+    if (rc != SQLITE_ROW) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+
+    present = sqlite3_column_int(st, 0);
+    is_int  = sqlite3_column_int(st, 1);
+    val     = sqlite3_column_int64(st, 2);
+    sqlite3_finalize(st);
+
+    if (!present)
+        return 0;
+    if (!is_int || val <= 0)
+        return -1;
+
+    *out_val = val;
+    return 0;
+}
+
+/* 讀取可選字串欄位；缺漏或 null 時 out[0] = '\0' 並回 0，非字串或過長回 -1 */
+static int read_opt_string(sqlite3 *db, const char *json, int len,
+                           const char *path, char *out, size_t out_size)
+{
+    sqlite3_stmt *st = NULL;
+    int rc, present;
+
+    out[0] = '\0';
+    if (sqlite3_prepare_v2(db,
+            "SELECT json_type(?1, ?2) IS NOT NULL AND json_type(?1, ?2) <> 'null';",
+            -1, &st, NULL) != SQLITE_OK)
+        return -1;
+
+    sqlite3_bind_text(st, 1, json, len, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, path, -1, SQLITE_STATIC);
+    rc = sqlite3_step(st);
+    present = (rc == SQLITE_ROW) ? sqlite3_column_int(st, 0) : -1;
+    sqlite3_finalize(st);
+
+    if (present < 0)
+        return -1;
+    if (!present)
+        return 0;
+
+    return db_json_get_string(db, json, len, path, out, out_size) == DB_OK ? 0 : -1;
+}
+
+/* OP_ADMIN_STORAGE_STATS: 全站儲存統計 + 即時上線人數 (online_users) */
+static ol_status_t admin_storage_stats(const auth_env_t *env,
+                                       const request_ctx_t *req,
+                                       worker_reply_t *reply)
+{
+    sqlite3 *db = env->db;
+    sqlite3_stmt *st = NULL;
+    int online_users;
+    const char *json;
+    size_t len;
+    char *copy;
+
+    if (req->body_len > 0 &&
+        (req->body_len > ADMIN_BODY_MAX ||
+         !check_json_object(db, (const char *)req->body, (int)req->body_len)))
+        return STATUS_ERR_INVALID_PACKET;
+
+    online_users = env->sessions ? ipc_online_users(env->sessions) : 0;
+    ipc_stats_t stats = { 0 };
+    if (env->sessions)
+        stats = ipc_stats_get(env->sessions);
+
+    const char *sql =
+        "SELECT json_object("
+        " 'total_used_bytes', (SELECT COALESCE(SUM(size), 0) FROM files),"
+        " 'total_files', (SELECT COUNT(*) FROM files),"
+        " 'online_users', ?1,"
+        " 'active_connections', ?2,"
+        " 'total_requests', ?3,"
+        " 'total_bytes_transferred', ?4,"
+        " 'total_users', (SELECT COUNT(*) FROM users),"
+        " 'total_quota_bytes', ("
+        "   SELECT COALESCE(SUM(CASE WHEN quota_bytes >= 0 THEN quota_bytes ELSE 0 END), 0)"
+        "   FROM users),"
+        " 'users', COALESCE(("
+        "   SELECT json_group_array(json_object("
+        "     'id', sub.id,"
+        "     'username', sub.username,"
+        "     'role', sub.role,"
+        "     'used_bytes', sub.used_bytes,"
+        "     'quota_bytes', sub.quota_bytes))"
+        "   FROM ("
+        "     SELECT id, username, role, used_bytes, quota_bytes"
+        "     FROM users ORDER BY id ASC"
+        "   ) sub"
+        " ), json('[]')));";
+
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
         return STATUS_ERR_INTERNAL;
-    // 聚合查詢即使沒有檔案也應回傳一列。
-    if (sqlite3_step(stmt) != SQLITE_ROW)
-    {
-        sqlite3_finalize(stmt);  // 釋放失敗的查詢。
+
+    sqlite3_bind_int(st, 1, online_users);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)stats.active_connections);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)stats.total_requests);
+    sqlite3_bind_int64(st, 4, (sqlite3_int64)stats.total_bytes_transferred);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+        sqlite3_finalize(st);
         return STATUS_ERR_INTERNAL;
     }
-    int64_t used = sqlite3_column_int64(stmt, 0);   // 所有檔案的大小總和，單位為 bytes。
-    int64_t files = sqlite3_column_int64(stmt, 1);  // 檔案筆數，包含空檔，不含資料夾。
-    sqlite3_finalize(stmt);  // 數值已複製，可以結束查詢。
 
-    int online = ipc_online_users(env->sessions);  // 同帳號多次登入只算一人，排除過期 Session。
-    ipc_stats_t stats = ipc_stats_get(env->sessions);  // 包含本次查詢請求，尚未送出本次回覆。
-    char json[320];  // 六個固定欄位及其十進位整數，預留字串結尾空間。
-    int len = snprintf(json, sizeof(json),  // 回傳 JSON 長度，不含結尾空字元。
-        "{\"total_used_bytes\":%" PRId64 ",\"total_files\":%" PRId64 ",\"online_users\":%d,"
-        "\"active_connections\":%" PRIu64 ",\"total_requests\":%" PRIu64 ",\"total_bytes_transferred\":%" PRIu64 "}",
-        used, files, online, stats.active_connections, stats.total_requests, stats.total_bytes_transferred);
-    // 格式化失敗或內容遭截斷時，不傳送不完整的 JSON。
-    if (len < 0 || len >= (int)sizeof(json))
+    json = (const char *)sqlite3_column_text(st, 0);
+    len  = (size_t)sqlite3_column_bytes(st, 0);
+    copy = json ? strdup(json) : NULL;
+    sqlite3_finalize(st);
+
+    if (!copy || len > OL_MAX_PAYLOAD) {
+        free(copy);
         return STATUS_ERR_INTERNAL;
-    reply->data = (uint8_t *)strdup(json);  // 複製到函式返回後仍有效的記憶體。
-    // 若複製失敗，Worker 只回傳錯誤狀態。
-    if (!reply->data)
+    }
+
+    reply->data = (uint8_t *)copy;
+    reply->len  = len;
+    return STATUS_OK;
+}
+
+/* OP_ADMIN_AUDIT_LOGS: 分頁與條件篩選查詢 audit_logs */
+static ol_status_t admin_audit_logs(const auth_env_t *env,
+                                    const request_ctx_t *req,
+                                    worker_reply_t *reply)
+{
+    sqlite3 *db = env->db;
+    audit_query_filter_t filter = { 0 };
+    char action[64]     = "";
+    char status[16]     = "";
+    char start_time[32] = "";
+    char end_time[32]   = "";
+    char *json_out = NULL;
+    size_t json_len = 0;
+    int rc;
+
+    if (req->body_len > 0) {
+        const char *json = (const char *)req->body;
+        if (req->body_len > ADMIN_BODY_MAX)
+            return STATUS_ERR_INVALID_PACKET;
+        int len = (int)req->body_len;
+        int64_t page = 0, limit = 0, uid = 0;
+
+        if (!check_json_object(db, json, len))
+            return STATUS_ERR_INVALID_PACKET;
+
+        if (read_opt_pos_int64(db, json, len, "$.page", &page) != 0 ||
+            read_opt_pos_int64(db, json, len, "$.limit", &limit) != 0 ||
+            read_opt_pos_int64(db, json, len, "$.user_id", &uid) != 0 ||
+            read_opt_string(db, json, len, "$.action", action, sizeof(action)) != 0 ||
+            read_opt_string(db, json, len, "$.status", status, sizeof(status)) != 0 ||
+            read_opt_string(db, json, len, "$.start_time", start_time, sizeof(start_time)) != 0 ||
+            read_opt_string(db, json, len, "$.end_time", end_time, sizeof(end_time)) != 0)
+            return STATUS_ERR_INVALID_PACKET;
+
+        if (status[0] && !audit_status_is_valid(status))
+            return STATUS_ERR_INVALID_PACKET;
+
+        filter.page       = (int)page;
+        filter.limit      = (int)limit;
+        filter.user_id    = uid;
+        filter.action     = action;
+        filter.status     = status;
+        filter.start_time = start_time;
+        filter.end_time   = end_time;
+    }
+
+    rc = audit_query_json(db, &filter, &json_out, &json_len);
+    if (rc == DB_ERR_INVALID) {
+        free(json_out);
+        return STATUS_ERR_INVALID_PACKET;
+    }
+    if (rc != DB_OK || !json_out || json_len > OL_MAX_PAYLOAD) {
+        free(json_out);
         return STATUS_ERR_INTERNAL;
-    reply->len = len;
+    }
+
+    reply->data = (uint8_t *)json_out;
+    reply->len  = json_len;
     return STATUS_OK;
 }
 
@@ -95,6 +287,12 @@ static ol_status_t set_user_quota(const auth_env_t *env, const request_ctx_t *re
     // req（const request_ctx_t *）已驗證的管理員身分，body 例如 {"id":2,"quota_bytes":10737418240}。
     sqlite3 *db = env->db;  // 本次請求的資料庫連線。
     sqlite3_stmt *stmt;     // 讀取 JSON 欄位的 SQL 指令。
+    if (!env->sessions)
+        return STATUS_ERR_INTERNAL;
+    if (!req->body || req->body_len == 0 ||
+        req->body_len > ADMIN_BODY_MAX ||
+        !check_json_object(db, (const char *)req->body, (int)req->body_len))
+        return STATUS_ERR_INVALID_PACKET;
     const char *sql =  // 兩欄都必須是 JSON 整數，避免把字串、布林值或 null 當成數字。
         "SELECT json_extract(?1,'$.id'), json_extract(?1,'$.quota_bytes')"
         " WHERE json_type(?1,'$.id')='integer' AND json_type(?1,'$.quota_bytes')='integer'";
@@ -210,6 +408,12 @@ static ol_status_t delete_user(const auth_env_t *env, const request_ctx_t *req)
     // req（const request_ctx_t *）登入管理員的身分及 JSON 內容，例如 {"id":2}。
     sqlite3 *db = env->db;  // 本次操作使用的資料庫連線。
     sqlite3_stmt *stmt;  // 解析目標帳號編號的 SQL 指令。
+    if (!env->sessions)
+        return STATUS_ERR_INTERNAL;
+    if (!req->body || req->body_len == 0 ||
+        req->body_len > ADMIN_BODY_MAX ||
+        !check_json_object(db, (const char *)req->body, (int)req->body_len))
+        return STATUS_ERR_INVALID_PACKET;
     const char *sql = "SELECT json_extract(?1,'$.id') WHERE json_type(?1,'$.id')='integer'";
     // SQL 編譯失敗時不執行任何刪除。
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
@@ -259,23 +463,29 @@ ol_status_t h_admin_handle(const auth_env_t *env, int fd, const ol_header_t *hdr
     // req（const request_ctx_t *）authz_check 依 Session 和資料庫取得的帳號 ID 與角色。
     // reply（worker_reply_t *，輸出）Worker 初始化為零的回應，查詢成功時填入 JSON。
     (void)fd;
+    if (!env || !env->db || !hdr || !req || !reply)
+        return STATUS_ERR_INTERNAL;
     // 沒有有效的登入帳號時拒絕請求。
     if (req->user_id <= 0)
         return STATUS_ERR_UNAUTHORIZED;
     // 即使已登入，一般會員也不能使用管理員功能。
     if (!authz_is_admin(req))
         return STATUS_ERR_FORBIDDEN;
-    // 管理員只需傳入 Token，查詢範圍固定為全站。
-    if (hdr->opcode == OP_ADMIN_STORAGE_STATS)
-        return storage_stats(env, reply);
-    // 查詢清單會回傳所有會員的最新配額和用量。
-    if (hdr->opcode == OP_ADMIN_USERS_LIST)
+
+    memset(reply, 0, sizeof(*reply));
+    switch (hdr->opcode) {
+    case OP_ADMIN_STORAGE_STATS:
+        return admin_storage_stats(env, req, reply);
+    case OP_ADMIN_USERS_LIST:
         return list_users(env->db, reply);
-    // 0x0503 由 Worker 的 OL_CAT_ADMIN 路由進入這裡。
-    if (hdr->opcode == OP_ADMIN_USER_QUOTA)
+    case OP_ADMIN_USER_QUOTA:
         return set_user_quota(env, req);
-    // 0x0504 只接受已通過上方權限檢查的管理員。
-    if (hdr->opcode == OP_ADMIN_USER_DELETE)
+    case OP_ADMIN_USER_DELETE:
         return delete_user(env, req);
-    return STATUS_ERR_INVALID_PACKET;
+    case OP_ADMIN_AUDIT_LOGS:
+        return admin_audit_logs(env, req, reply);
+    default:
+        LOG_WARN("admin", "unsupported opcode 0x%04x", hdr->opcode);
+        return STATUS_ERR_INVALID_PACKET;
+    }
 }

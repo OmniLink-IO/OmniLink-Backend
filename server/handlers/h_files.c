@@ -334,5 +334,12 @@ ol_status_t h_files_handle(const auth_env_t *env, int fd, const ol_header_t *hdr
     // 刪除由獨立函式處理授權、配額和 MinIO。
     if (hdr->opcode == OP_FILE_DELETE)
         return delete_file(env, req, id);
-    return download_file(env, fd, req, id, reply);
+    ol_status_t status = download_file(env, fd, req, id, reply);
+    db_audit_t log = {
+        .user_id = req->user_id, .username = req->username, .ip_addr = env->client_ip,
+        .action = "FILE_DOWNLOAD", .target_type = "file", .target_id = id,
+        .status = status == STATUS_OK ? "SUCCESS" : "FAILURE"
+    };
+    (void)db_audit_log(env->db, &log);
+    return status;
 }

@@ -102,10 +102,14 @@ int main(void)
     // 前兩次拒絕只回標頭，第三次已收完請求但尚未送出回覆。
     int incoming = OL_HEADER_SIZE + AUTHZ_TOKEN_LEN;  // 每次查詢的標頭和 Token 長度。
     int bytes = 3 * incoming + 2 * OL_HEADER_SIZE;  // 第一次成功查詢時的預期累計流量。
-    char expected[320];  // 依測試資料和實際封包長度推算的 JSON。
+    char expected[1024];  // 依測試資料和實際封包長度推算的 JSON。
     snprintf(expected, sizeof(expected),
         "{\"total_used_bytes\":0,\"total_files\":0,\"online_users\":2,"
-        "\"active_connections\":1,\"total_requests\":3,\"total_bytes_transferred\":%d}", bytes);
+        "\"active_connections\":1,\"total_requests\":3,\"total_bytes_transferred\":%d,"
+        "\"total_users\":2,\"total_quota_bytes\":100,\"users\":["
+        "{\"id\":1,\"username\":\"admin\",\"role\":\"admin\",\"used_bytes\":0,\"quota_bytes\":-1},"
+        "{\"id\":2,\"username\":\"alice\",\"role\":\"member\",\"used_bytes\":0,\"quota_bytes\":100}]}",
+        bytes);
     int len = request(fd, 'a', STATUS_OK, expected);  // 第一份統計回覆的內容長度。
     puts("2. 空站用量為零，三個 Session 對應兩人、一條連線");
 
@@ -119,7 +123,11 @@ int main(void)
     bytes += OL_HEADER_SIZE + len + incoming;  // 加入上一份回覆及本次請求。
     snprintf(expected, sizeof(expected),
         "{\"total_used_bytes\":4294967336,\"total_files\":3,\"online_users\":2,"
-        "\"active_connections\":1,\"total_requests\":4,\"total_bytes_transferred\":%d}", bytes);
+        "\"active_connections\":1,\"total_requests\":4,\"total_bytes_transferred\":%d,"
+        "\"total_users\":2,\"total_quota_bytes\":100,\"users\":["
+        "{\"id\":1,\"username\":\"admin\",\"role\":\"admin\",\"used_bytes\":4294967296,\"quota_bytes\":-1},"
+        "{\"id\":2,\"username\":\"alice\",\"role\":\"member\",\"used_bytes\":40,\"quota_bytes\":100}]}",
+        bytes);
     request(fd, 'a', STATUS_OK, expected);
     puts("3. 新增檔案後即時更新用量、檔案數、請求數與流量");
 
