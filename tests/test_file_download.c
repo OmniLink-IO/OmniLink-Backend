@@ -30,6 +30,15 @@ int minio_delete_object(const minio_config_t *cfg, const char *key)
     abort();
 }
 
+int minio_upload_file(const minio_config_t *cfg, const char *key, const char *path, const char *ct)
+{
+    (void)cfg;
+    (void)key;
+    (void)path;
+    (void)ct;
+    abort();
+}
+
 int minio_download_file(const minio_config_t *cfg, const char *key, const char *path)
 {
     // cfg（const minio_config_t *）上方的空設定，測試不連外。

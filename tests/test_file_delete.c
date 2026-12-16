@@ -37,6 +37,15 @@ int minio_download_file(const minio_config_t *cfg, const char *key, const char *
     abort();
 }
 
+int minio_upload_file(const minio_config_t *cfg, const char *key, const char *path, const char *ct)
+{
+    (void)cfg;
+    (void)key;
+    (void)path;
+    (void)ct;
+    abort();
+}
+
 // 直接呼叫檔案 Handler，免啟動正式 Server。
 static void check_delete(const auth_env_t *env, int user, const char *json, ol_status_t expected)
 {

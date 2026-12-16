@@ -1,8 +1,11 @@
 // 後端各項功能的實際處理邏輯，此 .c 檔負責上傳、下載、刪除、移動檔案
 #include "h_files.h"
+#include "auth_crypto.h"
 #include "ipc.h"
 #include "protocol.h"
+#include "quota.h"
 #include "storage_minio.h"
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +13,409 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define DOWNLOAD_CHUNK (64 * 1024)  // 每包最多 64 KiB，整個下載只重用一塊緩衝區。
+#define DOWNLOAD_CHUNK   (64 * 1024)  // 每包最多 64 KiB，整個下載只重用一塊緩衝區。
+#define UPLOAD_MAX_SLOTS WORKER_MAX_CONNS
+
+typedef struct {
+    int      active;
+    uint64_t conn_id;
+    int64_t  user_id;
+    int64_t  folder_id;
+    int64_t  expected_size;
+    int64_t  received_size;
+    int      magic_checked;
+    char     filename[256];
+    char     ext[16];
+    char     mime_type[64];
+    char     tmp_path[128];
+    FILE    *fp;
+} upload_slot_t;
+
+static upload_slot_t g_uploads[UPLOAD_MAX_SLOTS];
+
+static void upload_slot_clear(upload_slot_t *slot)
+{
+    if (!slot || !slot->active)
+        return;
+    if (slot->fp) {
+        fclose(slot->fp);
+        slot->fp = NULL;
+    }
+    if (slot->tmp_path[0])
+        unlink(slot->tmp_path);
+    memset(slot, 0, sizeof(*slot));
+}
+
+static upload_slot_t *upload_slot_find(uint64_t conn_id)
+{
+    for (int i = 0; i < UPLOAD_MAX_SLOTS; i++) {
+        if (g_uploads[i].active && g_uploads[i].conn_id == conn_id)
+            return &g_uploads[i];
+    }
+    return NULL;
+}
+
+static upload_slot_t *upload_slot_alloc(uint64_t conn_id)
+{
+    upload_slot_t *existing = upload_slot_find(conn_id);
+    if (existing) {
+        upload_slot_clear(existing);
+        return existing;
+    }
+    for (int i = 0; i < UPLOAD_MAX_SLOTS; i++) {
+        if (!g_uploads[i].active)
+            return &g_uploads[i];
+    }
+    return NULL;
+}
+
+void h_files_on_close(const auth_env_t *env, uint64_t conn_id)
+{
+    (void)env;
+    upload_slot_t *slot = upload_slot_find(conn_id);
+    if (slot)
+        upload_slot_clear(slot);
+}
+
+/* 檢查上傳檔名是否安全且符合白名單 (.pdf, .jpg, .png, .md, .txt) */
+static int validate_upload_filename(const char *name,
+                                    char *ext_out, size_t ext_sz,
+                                    char *mime_out, size_t mime_sz)
+{
+    if (!name || !name[0] || strlen(name) > 255)
+        return 0;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+        strpbrk(name, "/\\") != NULL || strstr(name, "..") != NULL)
+        return 0;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        if (*p < 32 || *p == 127)
+            return 0;
+    }
+
+    const char *dot = strrchr(name, '.');
+    if (!dot || dot == name)
+        return 0;
+
+    if (strcasecmp(dot, ".pdf") == 0) {
+        snprintf(ext_out, ext_sz, ".pdf");
+        snprintf(mime_out, mime_sz, "application/pdf");
+        return 1;
+    }
+    if (strcasecmp(dot, ".jpg") == 0) {
+        snprintf(ext_out, ext_sz, ".jpg");
+        snprintf(mime_out, mime_sz, "image/jpeg");
+        return 1;
+    }
+    if (strcasecmp(dot, ".png") == 0) {
+        snprintf(ext_out, ext_sz, ".png");
+        snprintf(mime_out, mime_sz, "image/png");
+        return 1;
+    }
+    if (strcasecmp(dot, ".md") == 0) {
+        snprintf(ext_out, ext_sz, ".md");
+        snprintf(mime_out, mime_sz, "text/markdown");
+        return 1;
+    }
+    if (strcasecmp(dot, ".txt") == 0) {
+        snprintf(ext_out, ext_sz, ".txt");
+        snprintf(mime_out, mime_sz, "text/plain");
+        return 1;
+    }
+    return 0;
+}
+
+/* 驗證檔案開頭 Magic Bytes，防止副檔名偽造 */
+static int validate_magic_bytes(const char *ext, const uint8_t *buf, size_t len)
+{
+    if (strcmp(ext, ".pdf") == 0)
+        return len >= 5 && memcmp(buf, "%PDF-", 5) == 0;
+    if (strcmp(ext, ".jpg") == 0)
+        return len >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF;
+    if (strcmp(ext, ".png") == 0) {
+        static const uint8_t png_sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+        return len >= 8 && memcmp(buf, png_sig, 8) == 0;
+    }
+    if (strcmp(ext, ".md") == 0 || strcmp(ext, ".txt") == 0) {
+        if (len >= 4 && memcmp(buf, "\x7F" "ELF", 4) == 0)
+            return 0;
+        if (len >= 2 && buf[0] == 'M' && buf[1] == 'Z')
+            return 0;
+        size_t check = len < 4096 ? len : 4096;
+        if (memchr(buf, '\0', check) != NULL)
+            return 0;
+        return 1;
+    }
+    return 0;
+}
+
+static void log_upload_audit(const auth_env_t *env, const request_ctx_t *req,
+                             const char *action, int64_t target_id,
+                             const char *detail, const char *status)
+{
+    db_audit_t entry = {
+        .user_id = req->user_id,
+        .username = req->username,
+        .action = action,
+        .target_type = "file",
+        .target_id = target_id,
+        .detail = detail,
+        .ip_addr = env->client_ip,
+        .status = status
+    };
+    (void)db_audit_log(env->db, &entry);
+}
+
+static ol_status_t upload_init(const auth_env_t *env, const request_ctx_t *req)
+{
+    sqlite3 *db = env->db;
+    const char *json = (const char *)req->body;
+    char filename[256] = {0};
+
+    if (db_json_get_string(db, json, (int)req->body_len, "$.filename",
+                           filename, sizeof(filename)) != DB_OK)
+        return STATUS_ERR_INVALID_PACKET;
+
+    char ext[16] = {0}, mime[64] = {0};
+    if (!validate_upload_filename(filename, ext, sizeof(ext), mime, sizeof(mime))) {
+        log_upload_audit(env, req, "FILE_UPLOAD_REJECTED", 0, "invalid filename or extension", "FAILURE");
+        return STATUS_ERR_UNSUPPORTED_MEDIA;
+    }
+
+    /* 解析 size（必為非負整數）與 folder_id（可為 null 或正整數） */
+    sqlite3_stmt *stmt = NULL;
+    const char *meta_sql =
+        "SELECT json_type(?1,'$.size')='integer', json_extract(?1,'$.size'),"
+        " json_type(?1,'$.folder_id'), json_extract(?1,'$.folder_id')";
+    if (sqlite3_prepare_v2(db, meta_sql, -1, &stmt, NULL) != SQLITE_OK)
+        return STATUS_ERR_INTERNAL;
+    sqlite3_bind_text(stmt, 1, json, (int)req->body_len, SQLITE_STATIC);
+
+    int size_ok = 0;
+    int64_t size = -1;
+    int64_t folder_id = 0;
+    int folder_valid = 1;
+
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        size_ok = sqlite3_column_int(stmt, 0);
+        size = sqlite3_column_int64(stmt, 1);
+        const char *ftype = (const char *)sqlite3_column_text(stmt, 2);
+        if (ftype && strcmp(ftype, "null") != 0) {
+            if (strcmp(ftype, "integer") == 0) {
+                folder_id = sqlite3_column_int64(stmt, 3);
+                if (folder_id <= 0)
+                    folder_valid = 0;
+            } else {
+                folder_valid = 0;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+
+    if (!size_ok || size < 0 || !folder_valid)
+        return STATUS_ERR_INVALID_PACKET;
+
+    /* 若指定資料夾，檢查是否存在且屬於目前登入者 */
+    if (folder_id > 0) {
+        const char *fsql = "SELECT 1 FROM folders WHERE id=?1 AND user_id=?2";
+        if (sqlite3_prepare_v2(db, fsql, -1, &stmt, NULL) != SQLITE_OK)
+            return STATUS_ERR_INTERNAL;
+        sqlite3_bind_int64(stmt, 1, folder_id);
+        sqlite3_bind_int64(stmt, 2, req->user_id);
+        int found = (sqlite3_step(stmt) == SQLITE_ROW);
+        sqlite3_finalize(stmt);
+        if (!found)
+            return STATUS_ERR_NOT_FOUND;
+    }
+
+    /* 檢查同目錄是否已有同名檔案 */
+    const char *dup_sql =
+        "SELECT 1 FROM files WHERE user_id=?1 AND folder_id IS ?2 AND filename=?3";
+    if (sqlite3_prepare_v2(db, dup_sql, -1, &stmt, NULL) != SQLITE_OK)
+        return STATUS_ERR_INTERNAL;
+    sqlite3_bind_int64(stmt, 1, req->user_id);
+    if (folder_id > 0)
+        sqlite3_bind_int64(stmt, 2, folder_id);
+    else
+        sqlite3_bind_null(stmt, 2);
+    sqlite3_bind_text(stmt, 3, filename, -1, SQLITE_STATIC);
+    int dup = (sqlite3_step(stmt) == SQLITE_ROW);
+    sqlite3_finalize(stmt);
+    if (dup)
+        return STATUS_ERR_CONFLICT;
+
+    /* 預先檢查 5GB 儲存配額 */
+    int qrc = quota_check(env->sessions, db, req->user_id, size);
+    if (qrc == DB_ERR_QUOTA)
+        return STATUS_ERR_QUOTA_EXCEEDED;
+    if (qrc != DB_OK)
+        return STATUS_ERR_INTERNAL;
+
+    upload_slot_t *slot = upload_slot_alloc(req->conn_id);
+    if (!slot)
+        return STATUS_ERR_INTERNAL;
+
+    snprintf(slot->tmp_path, sizeof(slot->tmp_path),
+             "/tmp/omnilink_up_%d_%llu.tmp",
+             (int)getpid(), (unsigned long long)req->conn_id);
+    unlink(slot->tmp_path);
+    int fd = open(slot->tmp_path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) {
+        memset(slot, 0, sizeof(*slot));
+        return STATUS_ERR_INTERNAL;
+    }
+    slot->fp = fdopen(fd, "wb");
+    if (!slot->fp) {
+        close(fd);
+        unlink(slot->tmp_path);
+        memset(slot, 0, sizeof(*slot));
+        return STATUS_ERR_INTERNAL;
+    }
+
+    slot->active = 1;
+    slot->conn_id = req->conn_id;
+    slot->user_id = req->user_id;
+    slot->folder_id = folder_id;
+    slot->expected_size = size;
+    slot->received_size = 0;
+    slot->magic_checked = 0;
+    snprintf(slot->filename, sizeof(slot->filename), "%s", filename);
+    snprintf(slot->ext, sizeof(slot->ext), "%s", ext);
+    snprintf(slot->mime_type, sizeof(slot->mime_type), "%s", mime);
+    return STATUS_OK;
+}
+
+static ol_status_t upload_chunk(const auth_env_t *env, const ol_header_t *hdr,
+                                const request_ctx_t *req, worker_reply_t *reply)
+{
+    upload_slot_t *slot = upload_slot_find(req->conn_id);
+    if (!slot || slot->user_id != req->user_id)
+        return STATUS_ERR_INVALID_PACKET;
+
+    if (slot->received_size + (int64_t)req->body_len > slot->expected_size) {
+        upload_slot_clear(slot);
+        return STATUS_ERR_INVALID_PACKET;
+    }
+
+    /* 第一塊有資料時執行 Magic Bytes 內容驗證 */
+    if (!slot->magic_checked && req->body_len > 0) {
+        if (!validate_magic_bytes(slot->ext, req->body, req->body_len)) {
+            log_upload_audit(env, req, "FILE_UPLOAD_REJECTED", 0, "magic bytes mismatch", "FAILURE");
+            upload_slot_clear(slot);
+            return STATUS_ERR_UNSUPPORTED_MEDIA;
+        }
+        slot->magic_checked = 1;
+    }
+
+    if (req->body_len > 0) {
+        if (fwrite(req->body, 1, req->body_len, slot->fp) != req->body_len) {
+            upload_slot_clear(slot);
+            return STATUS_ERR_INTERNAL;
+        }
+        slot->received_size += (int64_t)req->body_len;
+    }
+
+    if (!(hdr->flags & OL_FLAG_EOF))
+        return STATUS_OK;
+
+    /* 收到 EOF：關閉暫存檔並完成 MinIO 上傳 + SQLite Transaction */
+    fclose(slot->fp);
+    slot->fp = NULL;
+
+    if (slot->received_size != slot->expected_size) {
+        upload_slot_clear(slot);
+        return STATUS_ERR_INVALID_PACKET;
+    }
+
+    /* 空檔案若是二進位格式（.pdf/.jpg/.png），不符 Magic Bytes 簽章，拒絕 */
+    if (!slot->magic_checked &&
+        strcmp(slot->ext, ".txt") != 0 && strcmp(slot->ext, ".md") != 0) {
+        log_upload_audit(env, req, "FILE_UPLOAD_REJECTED", 0, "empty binary file rejected", "FAILURE");
+        upload_slot_clear(slot);
+        return STATUS_ERR_UNSUPPORTED_MEDIA;
+    }
+
+    char uuid[AUTH_UUID_SIZE];
+    if (auth_generate_uuid(uuid) != 0) {
+        upload_slot_clear(slot);
+        return STATUS_ERR_INTERNAL;
+    }
+
+    char object_key[160];
+    snprintf(object_key, sizeof(object_key), "users/%lld/%s",
+             (long long)req->user_id, uuid);
+
+    minio_config_t mcfg;
+    if (minio_load_config_from_env(&mcfg) != 0 ||
+        minio_upload_file(&mcfg, object_key, slot->tmp_path, slot->mime_type) != 0) {
+        upload_slot_clear(slot);
+        return STATUS_ERR_INTERNAL;
+    }
+
+    sqlite3 *db = env->db;
+    int64_t file_id = 0;
+    ol_status_t status = STATUS_ERR_INTERNAL;
+
+    ipc_quota_lock(env->sessions, req->user_id);
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK) {
+        int qrc = db_user_add_used(db, req->user_id, slot->received_size);
+        if (qrc == DB_ERR_QUOTA) {
+            status = STATUS_ERR_QUOTA_EXCEEDED;
+        } else if (qrc == DB_OK) {
+            sqlite3_stmt *stmt = NULL;
+            const char *ins =
+                "INSERT INTO files (user_id, folder_id, uuid, filename, object_key, mime_type, size) "
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+            if (sqlite3_prepare_v2(db, ins, -1, &stmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(stmt, 1, req->user_id);
+                if (slot->folder_id > 0)
+                    sqlite3_bind_int64(stmt, 2, slot->folder_id);
+                else
+                    sqlite3_bind_null(stmt, 2);
+                sqlite3_bind_text(stmt, 3, uuid, -1, SQLITE_STATIC);
+                sqlite3_bind_text(stmt, 4, slot->filename, -1, SQLITE_STATIC);
+                sqlite3_bind_text(stmt, 5, object_key, -1, SQLITE_STATIC);
+                sqlite3_bind_text(stmt, 6, slot->mime_type, -1, SQLITE_STATIC);
+                sqlite3_bind_int64(stmt, 7, slot->received_size);
+
+                if (sqlite3_step(stmt) == SQLITE_DONE) {
+                    file_id = sqlite3_last_insert_rowid(db);
+                    status = STATUS_OK;
+                }
+                sqlite3_finalize(stmt);
+            }
+        }
+
+        if (status == STATUS_OK && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+            status = STATUS_ERR_INTERNAL;
+        if (status != STATUS_OK) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            minio_delete_object(&mcfg, object_key);
+        }
+    }
+    ipc_quota_unlock(env->sessions, req->user_id);
+
+    char saved_name[256];
+    char saved_mime[64];
+    int64_t saved_size = slot->received_size;
+    snprintf(saved_name, sizeof(saved_name), "%s", slot->filename);
+    snprintf(saved_mime, sizeof(saved_mime), "%s", slot->mime_type);
+    upload_slot_clear(slot);
+
+    log_upload_audit(env, req, "FILE_UPLOAD", file_id, saved_name,
+                     status == STATUS_OK ? "SUCCESS" : "FAILURE");
+
+    if (status == STATUS_OK) {
+        char *out = malloc(512);
+        if (!out)
+            return STATUS_ERR_INTERNAL;
+        int len = snprintf(out, 512,
+                           "{\"id\":%lld,\"filename\":\"%s\",\"size\":%lld,\"mime_type\":\"%s\"}",
+                           (long long)file_id, saved_name, (long long)saved_size, saved_mime);
+        reply->data = (uint8_t *)out;
+        reply->len = (size_t)len;
+    }
+    return status;
+}
 
 // 從 JSON 取出檔案編號。後續更名、移動和刪除也能使用這個函式。
 static int64_t read_file_id(sqlite3 *db, const request_ctx_t *req)
@@ -321,6 +726,11 @@ ol_status_t h_files_handle(const auth_env_t *env, int fd, const ol_header_t *hdr
     // hdr（const ol_header_t *）解碼後的封包標頭，opcode 代表操作種類。
     // req（const request_ctx_t *）通過驗證的身分與移除 token 後的請求內容。
     // reply（worker_reply_t *，輸出）Worker 初始化的回應，送出後由 Worker 釋放。
+    if (hdr->opcode == OP_FILE_UPLOAD_INIT)
+        return upload_init(env, req);
+    if (hdr->opcode == OP_FILE_UPLOAD_CHUNK)
+        return upload_chunk(env, hdr, req, reply);
+
     // 下載、更新和刪除都需要檔案 ID。
     if (hdr->opcode != OP_FILE_DOWNLOAD && hdr->opcode != OP_FILE_UPDATE && hdr->opcode != OP_FILE_DELETE)
         return STATUS_ERR_INVALID_PACKET;

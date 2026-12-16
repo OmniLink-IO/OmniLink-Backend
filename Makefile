@@ -149,7 +149,7 @@ test-minio: $(TEST_DIR)/test_minio
 FOLDER_SRCS := server/handlers/h_folders.c server/db.c server/ipc.c
 FOLDER_LIBS := server/storage_minio.c -lcurl -lsqlite3 -pthread
 
-FILE_TEST_SRCS := server/handlers/h_files.c server/authz.c server/db.c server/ipc.c lib/protocol.c lib/crc32.c lib/sock_wrap.c
+FILE_TEST_SRCS := server/handlers/h_files.c server/authz.c server/auth_crypto.c server/quota.c server/db.c server/ipc.c lib/protocol.c lib/crc32.c lib/sock_wrap.c
 
 ADMIN_WORKER_SRCS := server/handlers/h_admin.c server/worker.c server/handlers/h_auth.c server/authz.c server/auth_crypto.c server/audit.c server/db.c server/ipc.c
 
@@ -180,26 +180,36 @@ test-admin-users: $(LIB_STATIC)
 .PHONY: test-file-delete
 test-file-delete:
 	@mkdir -p $(TEST_DIR)
-	$(CC) $(CFLAGS) -UNDEBUG tests/test_file_delete.c $(FILE_TEST_SRCS) -lsqlite3 -pthread -o $(TEST_DIR)/test_file_delete
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_file_delete.c $(FILE_TEST_SRCS) -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_file_delete
 	@$(TEST_DIR)/test_file_delete
 
 .PHONY: test-file-update
 test-file-update:
 	@mkdir -p $(TEST_DIR)
-	$(CC) $(CFLAGS) -UNDEBUG tests/test_file_update.c $(FILE_TEST_SRCS) server/storage_minio.c -lsqlite3 -lcurl -pthread -o $(TEST_DIR)/test_file_update
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_file_update.c $(FILE_TEST_SRCS) server/storage_minio.c -lsqlite3 -lcurl -lcrypt -pthread -o $(TEST_DIR)/test_file_update
 	@$(TEST_DIR)/test_file_update
 
 .PHONY: test-ipc-stats
 test-ipc-stats:
 	@mkdir -p $(TEST_DIR)
+<<<<<<< HEAD
 	$(CC) $(CFLAGS) -UNDEBUG tests/test_ipc_stats.c $(FILE_TEST_SRCS) server/worker.c server/handlers/h_auth.c server/auth_crypto.c server/audit.c lib/logger.c -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_ipc_stats
+=======
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_ipc_stats.c $(FILE_TEST_SRCS) server/worker.c server/handlers/h_auth.c -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_ipc_stats
+>>>>>>> b3f1ad3 (feat: wire server main, add HTTP-to-binary API gateway, and implement secure file upload)
 	@$(TEST_DIR)/test_ipc_stats
 
 .PHONY: test-file-download
 test-file-download:
 	@mkdir -p $(TEST_DIR)
-	$(CC) $(CFLAGS) -UNDEBUG tests/test_file_download.c $(FILE_TEST_SRCS) -lsqlite3 -pthread -o $(TEST_DIR)/test_file_download
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_file_download.c $(FILE_TEST_SRCS) -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_file_download
 	@$(TEST_DIR)/test_file_download
+
+.PHONY: test-file-upload
+test-file-upload:
+	@mkdir -p $(TEST_DIR)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_file_upload.c $(FILE_TEST_SRCS) -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_file_upload
+	@$(TEST_DIR)/test_file_upload
 
 .PHONY: test-folder-delete
 test-folder-delete:
