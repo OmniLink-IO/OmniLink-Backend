@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <time.h>
 
+#include "audit.h"
 #include "handlers/h_auth.h"
 #include "protocol.h"
 #include "sock_wrap.h"
@@ -311,6 +312,7 @@ int worker_run(int listen_fd, const worker_config_t *cfg)
     env.sessions = cfg->sessions;
     if (db_open(cfg->db_path, &env.db) != DB_OK)     /* fork 之後才開 */
         return -1;
+    audit_bind_db(env.db);
 
     for (i = 0; i < WORKER_MAX_CONNS; i++) {
         memset(&conns[i], 0, sizeof(conns[i]));
@@ -359,6 +361,7 @@ int worker_run(int listen_fd, const worker_config_t *cfg)
     for (i = 0; i < WORKER_MAX_CONNS; i++)
         if (conns[i].fd >= 0)
             conn_close(&env, &conns[i]);
+    audit_unbind_db();
     db_close(env.db);
     return result;
 }
