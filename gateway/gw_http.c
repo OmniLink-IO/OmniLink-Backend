@@ -284,6 +284,54 @@ int gw_query_get_i64(const char *query, const char *key, int64_t *out)
     return 0;
 }
 
+static int hex_val(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+int gw_query_get_str(const char *query, const char *key, char *out, size_t out_sz)
+{
+    if (!query || !*query || !key || !out || out_sz == 0) return 0;
+    out[0] = '\0';
+    size_t klen = strlen(key);
+    const char *p = query;
+
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t seg_len = amp ? (size_t)(amp - p) : strlen(p);
+        if (seg_len > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            const char *val = p + klen + 1;
+            size_t vlen = seg_len - klen - 1;
+            if (vlen == 0) return 0;
+            size_t j = 0;
+            for (size_t i = 0; i < vlen && j + 1 < out_sz; i++) {
+                if (val[i] == '+') {
+                    out[j++] = ' ';
+                } else if (val[i] == '%' && i + 2 < vlen) {
+                    int hi = hex_val(val[i + 1]);
+                    int lo = hex_val(val[i + 2]);
+                    if (hi >= 0 && lo >= 0) {
+                        out[j++] = (char)((hi << 4) | lo);
+                        i += 2;
+                    } else {
+                        out[j++] = val[i];
+                    }
+                } else {
+                    out[j++] = val[i];
+                }
+            }
+            out[j] = '\0';
+            return j > 0 ? 1 : 0;
+        }
+        if (!amp) break;
+        p = amp + 1;
+    }
+    return 0;
+}
+
 static int extract_quoted_param(const char *hdr, const char *param,
                                 char *out, size_t out_sz)
 {

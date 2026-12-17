@@ -192,11 +192,7 @@ test-file-update:
 .PHONY: test-ipc-stats
 test-ipc-stats:
 	@mkdir -p $(TEST_DIR)
-<<<<<<< HEAD
-	$(CC) $(CFLAGS) -UNDEBUG tests/test_ipc_stats.c $(FILE_TEST_SRCS) server/worker.c server/handlers/h_auth.c server/auth_crypto.c server/audit.c lib/logger.c -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_ipc_stats
-=======
-	$(CC) $(CFLAGS) -UNDEBUG tests/test_ipc_stats.c $(FILE_TEST_SRCS) server/worker.c server/handlers/h_auth.c -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_ipc_stats
->>>>>>> b3f1ad3 (feat: wire server main, add HTTP-to-binary API gateway, and implement secure file upload)
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_ipc_stats.c $(FILE_TEST_SRCS) server/worker.c server/handlers/h_auth.c server/audit.c lib/logger.c -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_ipc_stats
 	@$(TEST_DIR)/test_ipc_stats
 
 .PHONY: test-file-download
@@ -214,7 +210,7 @@ test-file-upload:
 .PHONY: test-gateway-upload
 test-gateway-upload: $(LIB_STATIC)
 	@mkdir -p $(TEST_DIR)
-	$(CC) $(CFLAGS) -UNDEBUG tests/test_gateway_upload.c gateway/gw_http.c gateway/gw_routes.c server/worker.c server/handlers/h_auth.c server/handlers/h_folders.c server/handlers/h_files.c server/authz.c server/auth_crypto.c server/quota.c server/db.c server/ipc.c $(LIB_STATIC) -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_gateway_upload
+	$(CC) $(CFLAGS) -UNDEBUG tests/test_gateway_upload.c gateway/gw_http.c gateway/gw_routes.c server/worker.c server/handlers/h_auth.c server/handlers/h_folders.c server/handlers/h_files.c server/authz.c server/auth_crypto.c server/quota.c server/db.c server/ipc.c server/audit.c $(LIB_STATIC) -lsqlite3 -lcrypt -pthread -o $(TEST_DIR)/test_gateway_upload
 	@$(TEST_DIR)/test_gateway_upload
 
 .PHONY: test-folder-delete

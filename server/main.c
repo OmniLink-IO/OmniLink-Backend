@@ -12,7 +12,9 @@
 #include "h_auth.h"
 #include "h_files.h"
 #include "h_folders.h"
+#include "h_shares.h"
 #include "ipc.h"
+#include "logger.h"
 #include "omnilink_proto.h"
 #include "sock_wrap.h"
 #include "storage_minio.h"
@@ -72,6 +74,7 @@ int main(void)
     if (install_signals() != 0)
         return 1;
 
+    logger_init(OL_LOG_INFO);
     printf("=== OmniLink Server Master (pid=%d) 啟動初始化 ===\n", (int)getpid());
 
     /* 1. Master 初始化 SQLite3 Schema 與預設 admin（完成後即關閉連線） */
@@ -114,6 +117,7 @@ int main(void)
     /* 註冊各模組 Handler 與斷線清理回呼（fork 之前完成，所有 Worker 繼承同一份路由表） */
     if (worker_register(OL_CAT_FOLDER, h_folders_handle) != 0 ||
         worker_register(OL_CAT_FILE, h_files_handle) != 0 ||
+        worker_register(OL_CAT_SHARE, h_shares_handle) != 0 ||
         worker_register(OL_CAT_ADMIN, h_admin_handle) != 0 ||
         worker_on_close(h_files_on_close) != 0) {
         fprintf(stderr, "[master] worker_register 失敗\n");

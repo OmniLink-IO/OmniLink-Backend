@@ -305,6 +305,38 @@ set -a && source .env && set +a
 
 - **Response (`200`)**：`{ "code": 0, "message": "ok", "data": null }`
 
+#### `GET /api/admin/logs`
+查詢系統稽核日誌（支援分頁與條件篩選）。
+
+- **Query Parameters**（皆可選）：
+  - `page`（預設 `1`）、`limit`（預設 `50`）
+  - `user_id`、`action`（如 `AUTH_LOGIN`、`FILE_UPLOAD`、`FILE_UPLOAD_REJECTED`、`SHARE_GRANT`、`ADMIN_QUOTA_UPDATE`、`ADMIN_USER_DELETE`、`PKT_CHECKSUM_ERR`）
+  - `status`（`SUCCESS` / `FAILURE`）、`start_time`、`end_time`（`YYYY-MM-DD HH:MM:SS`）
+- **Response (`200`)**：回傳 `page`、`limit`、`total` 與 `logs` 陣列。
+
+---
+
+### 3.5 權限分享（Shares / ACL）
+
+#### `GET /api/files/:id/permissions`（擁有者或 `admin`）
+查詢單一檔案目前開放權限的使用者清單與可見性狀態。
+
+#### `POST /api/files/:id/permissions`（擁有者或 `admin`）
+開放檔案檢視權限給指定使用者（自動將檔案 `visibility` 設為 `shared`）。
+
+- **Request Body**：`{ "username": "bob", "permission": "viewer" }`（亦可傳 `user_id`）
+
+#### `DELETE /api/files/:id/permissions/:userId`（擁有者或 `admin`）
+撤銷該使用者的檢視權限；若該檔案在 `shared` 狀態已無任何授權紀錄，自動恢復為 `private`。
+
+#### `PATCH /api/files/:id/visibility`（擁有者或 `admin`）
+切換檔案可見性（`private` / `shared` / `public_members`）。
+
+- **Request Body**：`{ "visibility": "public_members" }`
+
+#### `GET /api/shared-with-me`（需登入）
+列出其他使用者授權給目前登入者（以及 `public_members`）的所有檔案。
+
 ---
 
 ## 4. React 前端串接範例 (`fetch`)
@@ -366,8 +398,15 @@ export async function downloadFile(fileId: number, filename: string) {
 
 ---
 
-## 5. 後續待開放端點（尚未實作）
+## 5. 多執行緒壓測與 CRC32 驗證 (`omnilink_client`)
 
-以下端點已列於系統規格，待後端補上對應 Handler 後即於 Gateway 同步開通：
-- 檔案分享 ACL：`GET/POST /api/files/:id/permissions`、`DELETE /api/files/:id/permissions/:userId`、`PATCH /api/files/:id/visibility`、`GET /api/shared-with-me`
-- Admin 稽核日誌查詢：`GET /api/admin/logs?page=1&limit=50&action=&user_id=`
+```bash
+# 編譯全部執行檔（libomnilink.a/.so, omnilink_server, omnilink_client, omnilink_gateway）
+make clean && make all
+
+# 120 執行緒高並發壓測（每執行緒 10 輪 + PING/LOGIN/LOGOUT）
+./omnilink_client -h 127.0.0.1 -p 9090 -t 120 -n 10
+
+# 驗證 CRC32 封包竄改攔截
+./omnilink_client -h 127.0.0.1 -p 9090 -c
+```

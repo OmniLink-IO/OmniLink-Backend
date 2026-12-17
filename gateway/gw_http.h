@@ -39,6 +39,9 @@ int  gw_http_send_chunk_eof(int fd);
 /* 從 query string（如 "parent_id=12&foo=bar"）取出正整數；找到且合法回 1，未出現回 0，格式錯誤回 -1 */
 int  gw_query_get_i64(const char *query, const char *key, int64_t *out);
 
+/* 從 query string 取出字串值（自動做 %XX 與 '+' 解碼）；找到且非空回 1，未出現或空值回 0 */
+int  gw_query_get_str(const char *query, const char *key, char *out, size_t out_sz);
+
 /* 解析 multipart/form-data，取出 file 欄位內容、檔名與可選的 folder_id；成功回 0 */
 int  gw_http_parse_multipart(const gw_request_t *req,
                              char *filename_out, size_t filename_sz,

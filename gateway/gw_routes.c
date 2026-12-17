@@ -69,6 +69,31 @@ static int match_id_route(const char *path, const char *prefix,
     return parse_positive_i64(tmp, out_id);
 }
 
+/* 匹配像 "/api/files/12/permissions/34" 兩段正整數 ID */
+static int match_two_ids_route(const char *path, const char *prefix,
+                               const char *mid, int64_t *out_id1, int64_t *out_id2)
+{
+    size_t plen = strlen(prefix);
+    if (strncmp(path, prefix, plen) != 0)
+        return 0;
+    const char *p1 = path + plen;
+    const char *mpos = strstr(p1, mid);
+    if (!mpos || mpos == p1)
+        return 0;
+    size_t len1 = (size_t)(mpos - p1);
+    if (len1 >= 24) return 0;
+    char tmp1[24];
+    memcpy(tmp1, p1, len1);
+    tmp1[len1] = '\0';
+    if (!parse_positive_i64(tmp1, out_id1))
+        return 0;
+
+    const char *p2 = mpos + strlen(mid);
+    if (strchr(p2, '/') != NULL)
+        return 0;
+    return parse_positive_i64(p2, out_id2);
+}
+
 /* 將 [64B token][body] 打包後送出（若 opcode 不需認證則直接送 body） */
 static int send_authed_packet(int sfd, uint16_t opcode, uint8_t flags,
                               const char *token, const void *body, size_t body_len)
@@ -454,6 +479,50 @@ void gw_route_dispatch(int client_fd, const gw_request_t *req,
         return;
     }
 
+    /* ---- Shares (ACL) ---- */
+    if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/shared-with-me") == 0) {
+        proxy_json_op(client_fd, backend, OP_SHARE_WITH_ME, req->auth_token, "", 0);
+        return;
+    }
+    if (strcmp(req->method, "GET") == 0 && match_id_route(req->path, "/api/files/", "/permissions", &id)) {
+        char body[64];
+        int blen = snprintf(body, sizeof(body), "{\"file_id\":%lld}", (long long)id);
+        proxy_json_op(client_fd, backend, OP_SHARE_LIST_PERMS, req->auth_token, body, (size_t)blen);
+        return;
+    }
+    if (strcmp(req->method, "POST") == 0 && match_id_route(req->path, "/api/files/", "/permissions", &id)) {
+        size_t jlen = 0;
+        char *merged = inject_id_into_json(id, req->body, req->body_len, &jlen);
+        if (!merged) {
+            gw_http_send_json_envelope(client_fd, 400, STATUS_ERR_INVALID_PACKET, "invalid json body", NULL);
+            return;
+        }
+        proxy_json_op(client_fd, backend, OP_SHARE_GRANT, req->auth_token, merged, jlen);
+        free(merged);
+        return;
+    }
+    int64_t user_id = 0;
+    if (strcmp(req->method, "DELETE") == 0 &&
+        match_two_ids_route(req->path, "/api/files/", "/permissions/", &id, &user_id)) {
+        char body[96];
+        int blen = snprintf(body, sizeof(body),
+                            "{\"file_id\":%lld,\"user_id\":%lld}",
+                            (long long)id, (long long)user_id);
+        proxy_json_op(client_fd, backend, OP_SHARE_REVOKE, req->auth_token, body, (size_t)blen);
+        return;
+    }
+    if (strcmp(req->method, "PATCH") == 0 && match_id_route(req->path, "/api/files/", "/visibility", &id)) {
+        size_t jlen = 0;
+        char *merged = inject_id_into_json(id, req->body, req->body_len, &jlen);
+        if (!merged) {
+            gw_http_send_json_envelope(client_fd, 400, STATUS_ERR_INVALID_PACKET, "invalid json body", NULL);
+            return;
+        }
+        proxy_json_op(client_fd, backend, OP_SHARE_SET_VISIBILITY, req->auth_token, merged, jlen);
+        free(merged);
+        return;
+    }
+
     /* ---- Admin ---- */
     if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/admin/stats") == 0) {
         proxy_json_op(client_fd, backend, OP_ADMIN_STORAGE_STATS, req->auth_token, "", 0);
@@ -461,6 +530,64 @@ void gw_route_dispatch(int client_fd, const gw_request_t *req,
     }
     if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/admin/users") == 0) {
         proxy_json_op(client_fd, backend, OP_ADMIN_USERS_LIST, req->auth_token, "", 0);
+        return;
+    }
+    if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/admin/logs") == 0) {
+        int64_t page = 0, limit = 0, uid = 0;
+        char action[64] = "", status[16] = "", start_time[32] = "", end_time[32] = "";
+        int r_page  = gw_query_get_i64(req->query, "page", &page);
+        int r_limit = gw_query_get_i64(req->query, "limit", &limit);
+        int r_uid   = gw_query_get_i64(req->query, "user_id", &uid);
+        if (r_page < 0 || r_limit < 0 || r_uid < 0) {
+            gw_http_send_json_envelope(client_fd, 400, STATUS_ERR_INVALID_PACKET, "invalid query param", NULL);
+            return;
+        }
+        int r_act = gw_query_get_str(req->query, "action", action, sizeof(action));
+        int r_st  = gw_query_get_str(req->query, "status", status, sizeof(status));
+        int r_s   = gw_query_get_str(req->query, "start_time", start_time, sizeof(start_time));
+        int r_e   = gw_query_get_str(req->query, "end_time", end_time, sizeof(end_time));
+
+        char body[512];
+        size_t pos = 0;
+        int first = 1;
+        body[pos++] = '{';
+        if (r_page == 1 && page > 0) {
+            pos += (size_t)snprintf(body + pos, sizeof(body) - pos, "%s\"page\":%lld", first ? "" : ",", (long long)page);
+            first = 0;
+        }
+        if (r_limit == 1 && limit > 0) {
+            pos += (size_t)snprintf(body + pos, sizeof(body) - pos, "%s\"limit\":%lld", first ? "" : ",", (long long)limit);
+            first = 0;
+        }
+        if (r_uid == 1 && uid > 0) {
+            pos += (size_t)snprintf(body + pos, sizeof(body) - pos, "%s\"user_id\":%lld", first ? "" : ",", (long long)uid);
+            first = 0;
+        }
+        if (r_act == 1) {
+            char esc[128]; json_escape_str(action, esc, sizeof(esc));
+            pos += (size_t)snprintf(body + pos, sizeof(body) - pos, "%s\"action\":\"%s\"", first ? "" : ",", esc);
+            first = 0;
+        }
+        if (r_st == 1) {
+            char esc[32]; json_escape_str(status, esc, sizeof(esc));
+            pos += (size_t)snprintf(body + pos, sizeof(body) - pos, "%s\"status\":\"%s\"", first ? "" : ",", esc);
+            first = 0;
+        }
+        if (r_s == 1) {
+            char esc[64]; json_escape_str(start_time, esc, sizeof(esc));
+            pos += (size_t)snprintf(body + pos, sizeof(body) - pos, "%s\"start_time\":\"%s\"", first ? "" : ",", esc);
+            first = 0;
+        }
+        if (r_e == 1) {
+            char esc[64]; json_escape_str(end_time, esc, sizeof(esc));
+            pos += (size_t)snprintf(body + pos, sizeof(body) - pos, "%s\"end_time\":\"%s\"", first ? "" : ",", esc);
+            first = 0;
+        }
+        body[pos++] = '}';
+        body[pos] = '\0';
+
+        proxy_json_op(client_fd, backend, OP_ADMIN_AUDIT_LOGS, req->auth_token,
+                      first ? "" : body, first ? 0 : pos);
         return;
     }
     if (strcmp(req->method, "PATCH") == 0 && match_id_route(req->path, "/api/admin/users/", "/quota", &id)) {
